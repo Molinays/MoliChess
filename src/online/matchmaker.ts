@@ -38,7 +38,8 @@ export function eloTolerance(elapsedSec: number) {
 const INVITE_TIMEOUT = 25000;
 const CHANNEL_TIMEOUT = 25000;
 const DIRECT_TIMEOUT = 10000; // oltre, la connessione diretta non si aprirà più: si passa dai relay
-const RELAY_REPLY_TIMEOUT = 12000;
+const RELAY_REPLY_TIMEOUT = 15000;
+const RESEND = 3000; // un messaggio perso non deve costare un intero tentativo
 const NET_REPUBLISH = 15000; // l'annuncio sui relay scade dopo 45 s
 
 const renewed = (s: Seeker) => s.lastSeen - s.firstSeen > 8000;
@@ -57,6 +58,10 @@ export class Matchmaker {
   /** inviti già visti: lo stesso invito arriva sia in rete locale sia dai relay */
   private seenInvites = new Set<string>();
   private lastNetPublish = 0;
+  /** nostre risposte, da rimandare se l'altro ripete la richiesta perché non le ha ricevute */
+  private replies = new Map<string, { body: SigBody; via: Set<Via>; at: number }>();
+  private yielded = '';
+  private lastFail = '';
   private hubStatus: HubStatus = { relaysOk: 0, relaysTotal: 0, lan: 'off' };
 
   constructor(
@@ -77,7 +82,7 @@ export class Matchmaker {
     if (this.stopped) return;
     const elapsed = (Date.now() - this.me.started) / 1000;
     const seekers = [...this.seekers.values()].filter((s) => this.alive(s) && s.seek.tc === this.me.tc && (s.seek.code ?? '') === (this.me.code ?? '')).length;
-    this.opts.onStatus({ phase: this.busy && phase === 'searching' ? 'connecting' : phase, elapsed, tolerance: eloTolerance(elapsed), seekers, hub: this.hubStatus, message });
+    this.opts.onStatus({ phase: this.busy && phase === 'searching' ? 'connecting' : phase, elapsed, tolerance: eloTolerance(elapsed), seekers, hub: this.hubStatus, message: message ?? (this.lastFail || undefined) });
   }
 
   private alive(s: Seeker) {
@@ -140,6 +145,23 @@ export class Matchmaker {
     if (cands.length) void this.invite(cands[0]);
   }
 
+  /** Manda un messaggio e lo ripete finché `until` non si risolve. */
+  private async ask<T>(pk: string, body: SigBody, via: Set<Via>, until: Promise<T>): Promise<T> {
+    const send = () => void this.hub.sendSig(pk, body, via);
+    send();
+    const timer = window.setInterval(send, RESEND);
+    try {
+      return await until;
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  private reply(key: string, pk: string, body: SigBody, via: Set<Via>) {
+    this.replies.set(key, { body, via, at: Date.now() });
+    return this.hub.sendSig(pk, body, via);
+  }
+
   private release(pk: string, retryMs: number) {
     this.tried.set(pk, Date.now() + retryMs);
     this.busy = false;
@@ -162,8 +184,9 @@ export class Matchmaker {
         this.pending = { pk: s.pk, nonce, resolve };
         setTimeout(() => resolve(null), INVITE_TIMEOUT);
       });
-      await this.hub.sendSig(s.pk, { kind: 'invite', sdp: o.sdp, nonce, seek: this.me }, via);
-      const a = await answer;
+      const a = await this.ask(s.pk, { kind: 'invite', sdp: o.sdp, nonce, seek: this.me }, via, answer);
+      // nel frattempo abbiamo accettato l'invito dell'altro: il nostro decade
+      if (this.yielded === nonce) return void pc.close();
       this.pending = null;
       if (this.stopped) throw new Error('annullato');
       if (a?.kind === 'busy') reason = 'busy';
@@ -180,8 +203,7 @@ export class Matchmaker {
         this.pending = { pk: s.pk, nonce, relay: true, resolve };
         setTimeout(() => resolve(null), RELAY_REPLY_TIMEOUT);
       });
-      await this.hub.sendSig(s.pk, { kind: 'relay', nonce }, via);
-      const r = await reply;
+      const r = await this.ask(s.pk, { kind: 'relay', nonce }, via, reply);
       this.pending = null;
       if (r?.kind !== 'relay-ok' || this.stopped) {
         link.pc.close();
@@ -189,9 +211,10 @@ export class Matchmaker {
       }
       pc.close();
       this.done({ hub: this.hub, ...link, role: 'offerer', peer: s });
-    } catch {
+    } catch (e) {
       pc?.close();
       this.pending = null;
+      this.lastFail = `Ultimo tentativo con ${s.seek.name}: ${e instanceof Error ? e.message : 'errore'}. Riprovo…`;
       // avvisa l'altro, così non resta ad aspettare un canale che non si aprirà mai
       if (reason !== 'busy') void this.hub.sendSig(s.pk, { kind: 'cancel', nonce }, via);
       // nessuna risposta: probabilmente non c'è più, meglio passare ad altri per un po'
@@ -200,6 +223,17 @@ export class Matchmaker {
   }
 
   private async onSig(pk: string, body: SigBody, via: Via) {
+    // richiesta ripetuta: la nostra risposta si è persa, la rimandiamo (anche a partita già avviata)
+    if (body.kind === 'invite' || body.kind === 'relay') {
+      const sent = this.replies.get(pk + ':' + body.nonce + ':' + body.kind);
+      if (sent) {
+        if (Date.now() - sent.at > 2000) {
+          sent.at = Date.now();
+          await this.hub.sendSig(pk, sent.body, sent.via);
+        }
+        return;
+      }
+    }
     if (this.stopped) return;
     if (body.kind === 'answer' || body.kind === 'busy' || body.kind === 'relay-ok') {
       // la risposta all'invito arriva due volte (rete locale e relay): la seconda non deve chiudere l'attesa del ripiego
@@ -224,9 +258,16 @@ export class Matchmaker {
     const invited = cleanSeek(body.seek);
     const s = this.seekers.get(pk) ?? (invited ? { pk, seek: invited, via: new Set<Via>([via]), lastSeen: Date.now(), firstSeen: Date.now() } : undefined);
     const viaSet = s ? new Set([...s.via, via]) : new Set<Via>([via]);
+    // ci siamo invitati a vicenda: vale l'invito del "minore", l'altro ritira il suo
+    if (s && this.pending && this.pending.pk === pk && !this.pending.relay && pk < this.hub.pk) {
+      this.yielded = this.pending.nonce;
+      this.pending.resolve(null);
+      this.pending = null;
+      this.busy = false;
+    }
     // l'Elo l'ha già valutato chi invita: qui contano cadenza, codice ed essere liberi
     if (this.busy || !s || !this.sameRoom(s.seek)) {
-      await this.hub.sendSig(pk, { kind: 'busy', nonce: body.nonce }, viaSet);
+      await this.reply(key + ':invite', pk, { kind: 'busy', nonce: body.nonce }, viaSet);
       return;
     }
     this.busy = true;
@@ -241,20 +282,21 @@ export class Matchmaker {
       const a = await acceptOffer(body.sdp);
       pc = a.pc;
       if (this.stopped) throw new Error('annullato');
-      await this.hub.sendSig(pk, { kind: 'answer', sdp: a.sdp, nonce: body.nonce }, viaSet);
+      await this.reply(key + ':invite', pk, { kind: 'answer', sdp: a.sdp, nonce: body.nonce }, viaSet);
       const direct = a.channel.then(async (ch) => ((await waitOpen(ch, CHANNEL_TIMEOUT)) ? ch : null));
       const got = await Promise.race([direct, relayAsked, aborted, new Promise<null>((r) => setTimeout(() => r(null), CHANNEL_TIMEOUT))]);
       if (!got || this.stopped) throw new Error('connessione non riuscita');
       this.answering = null;
       if (got === 'relay') {
         const link = relayLink(this.hub, pk, body.nonce);
-        await this.hub.sendSig(pk, { kind: 'relay-ok', nonce: body.nonce }, viaSet);
+        await this.reply(key + ':relay', pk, { kind: 'relay-ok', nonce: body.nonce }, viaSet);
         pc.close();
         this.done({ hub: this.hub, ...link, role: 'answerer', peer: s });
       } else this.done({ hub: this.hub, pc, channel: got, role: 'answerer', peer: s });
     } catch {
       pc?.close();
       this.answering = null;
+      this.lastFail = `Ultimo tentativo con ${s.seek.name}: il collegamento non si è aperto. Riprovo…`;
       if (!this.stopped) this.release(pk, 3000);
     }
   }

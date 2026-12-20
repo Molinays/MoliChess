@@ -221,7 +221,7 @@ export function SettingsPage() {
           <div className="muted small" style={{ marginTop: 14, lineHeight: 1.6 }}>
             Scorciatoie: <span className="kbd">←</span> <span className="kbd">→</span> mosse · <span className="kbd">F</span> gira · <span className="kbd">Spazio</span> mossa migliore (Analisi) · clic destro + trascina per disegnare frecce (Shift rosso, Ctrl verde, Alt giallo).
           </div>
-          <div className="muted small" style={{ marginTop: 14 }}>MoliChess 1.2.12 · pezzi “cburnett” di Colin M.L. Burnett · Stockfish (GPLv3).</div>
+          <div className="muted small" style={{ marginTop: 14 }}>MoliChess 1.2.13 · pezzi “cburnett” di Colin M.L. Burnett · Stockfish (GPLv3).</div>
         </div>
       </div>
     </div>

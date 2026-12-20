@@ -1,6 +1,6 @@
 [package]
 name = "molichess"
-version = "1.2.12"
+version = "1.2.13"
 description = "MoliChess - gioca e allenati a scacchi"
 authors = ["Molinays"]
 edition = "2021"
