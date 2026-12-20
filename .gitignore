@@ -1,0 +1,9 @@
+node_modules
+dist
+release/
+src-tauri/target/
+src-tauri/target-b/
+src-tauri/gen/
+portable/target/
+*.log
+.env

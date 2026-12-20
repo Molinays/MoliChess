@@ -1,0 +1,22 @@
+1 ICON "../src-tauri/icons/icon.ico"
+1 VERSIONINFO
+FILEVERSION 1,2,11,0
+PRODUCTVERSION 1,2,11,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041004B0"
+    BEGIN
+      VALUE "CompanyName", "Molinays"
+      VALUE "FileDescription", "MoliChess (portable)"
+      VALUE "FileVersion", "1.2.11"
+      VALUE "ProductName", "MoliChess"
+      VALUE "ProductVersion", "1.2.11"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Molinays"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0410, 1200
+  END
+END

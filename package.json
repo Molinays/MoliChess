@@ -1,0 +1,31 @@
+{
+  "name": "molichess",
+  "private": true,
+  "version": "1.2.11",
+  "type": "module",
+  "author": "Molinays",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "portable": "powershell -ExecutionPolicy Bypass -File scripts/portable.ps1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "chess.js": "^1.4.0",
+    "nostr-tools": "^2.26.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "stockfish": "^19.0.2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "chessground": "^9.2.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  }
+}
