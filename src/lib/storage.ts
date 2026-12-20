@@ -90,9 +90,13 @@ export const DEFAULT_SETTINGS: Settings = {
   brilliantVideo: true,
   avatar: 'default',
   country: 'IT',
-  relays: 'wss://relay.damus.io\nwss://nos.lol\nwss://relay.primal.net\nwss://nostr.mom\nwss://offchain.pub',
+  relays: ['relay.damus.io', 'nos.lol', 'relay.primal.net', 'nostr.mom', 'offchain.pub', 'relay.snort.social', 'purplerelay.com', 'nostr.bitcoiner.social', 'nostr-01.yakihonne.com', 'nostr.data.haus']
+    .map((h) => 'wss://' + h).join('\n'),
 };
 export const settingsStore = new Store<Settings>('settings', load('settings', DEFAULT_SETTINGS));
+// chi aveva salvato l'elenco predefinito di prima riceve quello allargato (un elenco personalizzato resta)
+const RELAYS_1_2_11 = 'wss://relay.damus.io\nwss://nos.lol\nwss://relay.primal.net\nwss://nostr.mom\nwss://offchain.pub';
+if (settingsStore.value.relays === RELAYS_1_2_11) settingsStore.set((s) => ({ ...s, relays: DEFAULT_SETTINGS.relays }));
 export const useSettings = () => useStore(settingsStore);
 
 // ---------- Archivio partite ----------

@@ -42,6 +42,7 @@ export interface SigBody {
   sdp?: string;
   gameId?: string;
   nonce: string;
+  seek?: SeekInfo; // con l'invito: chi lo riceve può non aver ancora visto l'annuncio
 }
 
 interface Envelope {
@@ -119,6 +120,7 @@ export class NetHub {
   private lastSeekAt = 0; // created_at dell'ultimo annuncio: quello dopo deve essere più recente per sostituirlo
   private convKeys = new Map<string, Uint8Array>();
   private seekAt = new Map<string, number>();
+  private firstSeek = new Map<string, { created: number; at: number }>();
   status: HubStatus = { relaysOk: 0, relaysTotal: 0, lan: 'off' };
   onSeek: (pk: string, seek: SeekInfo | null, via: Via) => void = () => {};
   onSig: (pk: string, body: SigBody, via: Via) => void = () => {};
@@ -137,7 +139,8 @@ export class NetHub {
       await Promise.race([syncClock(), new Promise((r) => setTimeout(r, 4000))]);
       this.pool = new SimplePool({ enableReconnect: true });
       this.status.relaysTotal = this.relays.length;
-      const since = netNow() - 90;
+      // margine largo: se l'orologio di uno dei due è sbagliato (server orario bloccato) si deve vedere lo stesso
+      const since = netNow() - 3600;
       this.subs.push(
         this.pool.subscribeMany(this.relays, { kinds: [SEEK_KIND], '#t': [SEEK_TAG], since }, {
           onevent: (ev) => {
@@ -145,10 +148,14 @@ export class NetHub {
             // ogni relay rimanda gli stessi eventi: conta solo il più recente di ciascun giocatore
             if ((this.seekAt.get(ev.pubkey) ?? 0) > ev.created_at) return;
             this.seekAt.set(ev.pubkey, ev.created_at);
+            // annuncio rimasto sul relay da una ricerca vecchia: chi cerca davvero lo rinnova ogni 15 s.
+            // Se invece lo vediamo rinnovarsi sotto i nostri occhi è vivo, qualunque ora segni il suo PC.
+            const first = this.firstSeek.get(ev.pubkey);
+            if (!first) this.firstSeek.set(ev.pubkey, { created: ev.created_at, at: Date.now() });
+            const renewed = !!first && ev.created_at - first.created >= 10 && Date.now() - first.at > 5000;
             const exp = ev.tags.find((t) => t[0] === 'expiration')?.[1];
-            if (exp && +exp < netNow()) return this.onSeek(ev.pubkey, null, 'net');
-            // annuncio rimasto sul relay da una ricerca vecchia: chi cerca davvero lo rinnova ogni 15 s
-            if (netNow() - ev.created_at > 45) return;
+            const old = netNow() - ev.created_at > 45 || (!!exp && +exp < netNow());
+            if (old && !renewed) return;
             let content: unknown = null;
             try {
               content = JSON.parse(ev.content);
@@ -160,7 +167,7 @@ export class NetHub {
         }),
       );
       this.subs.push(
-        this.pool.subscribeMany(this.relays, { kinds: [SIG_KIND], '#p': [this.pk], '#t': [SIG_TAG], since: netNow() - 900 }, {
+        this.pool.subscribeMany(this.relays, { kinds: [SIG_KIND], '#p': [this.pk], '#t': [SIG_TAG], since: netNow() - 3600 }, {
           onevent: (ev) => {
             if (this.seenIds.has(ev.id)) return;
             this.seenIds.add(ev.id);
@@ -175,7 +182,7 @@ export class NetHub {
         }),
       );
       this.subs.push(
-        this.pool.subscribeMany(this.relays, { kinds: [LIVE_KIND], '#p': [this.pk], '#t': [LIVE_TAG], since: netNow() - 60 }, {
+        this.pool.subscribeMany(this.relays, { kinds: [LIVE_KIND], '#p': [this.pk], '#t': [LIVE_TAG] }, {
           onevent: (ev) => {
             if (this.seenIds.has(ev.id)) return;
             this.seenIds.add(ev.id);
@@ -257,12 +264,12 @@ export class NetHub {
         {
           kind: SEEK_KIND,
           created_at: now,
-          tags: [['d', 'molichess-seek'], ['t', SEEK_TAG], ['expiration', String(now + 120)]],
+          tags: [['d', 'molichess-seek'], ['t', SEEK_TAG], ['expiration', String(now + 3600)]],
           content: JSON.stringify(seek),
         },
         this.sk,
       );
-      await Promise.allSettled(this.pool.publish(this.relays, ev));
+      await this.publish(ev);
       this.refreshRelayStatus();
     }
   }
@@ -275,10 +282,10 @@ export class NetHub {
       const ev = finalizeEvent(
         // la scadenza deve stare nel futuro: i relay rifiutano gli eventi già scaduti, e allora il vecchio
         // annuncio resterebbe visibile. Il contenuto vuoto vuol dire "non sono più in ricerca".
-        { kind: SEEK_KIND, created_at: Math.max(now, this.lastSeekAt + 1), tags: [['d', 'molichess-seek'], ['t', SEEK_TAG], ['expiration', String(now + 120)]], content: '{}' },
+        { kind: SEEK_KIND, created_at: Math.max(now, this.lastSeekAt + 1), tags: [['d', 'molichess-seek'], ['t', SEEK_TAG], ['expiration', String(now + 3600)]], content: '{}' },
         this.sk,
       );
-      await Promise.allSettled(this.pool.publish(this.relays, ev));
+      await this.publish(ev);
     }
   }
 
@@ -290,12 +297,12 @@ export class NetHub {
         {
           kind: SIG_KIND,
           created_at: netNow(),
-          tags: [['d', 'molichess-sig-' + body.nonce + '-' + body.kind], ['p', to], ['t', SIG_TAG], ['expiration', String(netNow() + 600)]],
+          tags: [['d', 'molichess-sig-' + body.nonce + '-' + body.kind], ['p', to], ['t', SIG_TAG], ['expiration', String(netNow() + 3600)]],
           content: nip44.encrypt(JSON.stringify(body), this.conv(to)),
         },
         this.sk,
       );
-      await Promise.allSettled(this.pool.publish(this.relays, ev));
+      await this.publish(ev);
     }
   }
 
@@ -309,7 +316,12 @@ export class NetHub {
       { kind: LIVE_KIND, created_at: netNow(), tags: [['p', to], ['t', LIVE_TAG]], content: nip44.encrypt(JSON.stringify(frame), this.conv(to)) },
       this.sk,
     );
-    await Promise.allSettled(this.pool.publish(this.relays, ev));
+    await this.publish(ev);
+  }
+
+  /** Basta che un relay accetti: uno lento o bloccato non deve ritardare gli altri. */
+  private async publish(ev: ReturnType<typeof finalizeEvent>) {
+    if (this.pool) await Promise.any(this.pool.publish(this.relays, ev)).catch(() => {});
   }
 
   close() {

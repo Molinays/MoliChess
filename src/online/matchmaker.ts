@@ -2,7 +2,7 @@
 // allarga col tempo, poi scambio offerta/risposta WebRTC. Il giocatore con la chiave pubblica
 // "minore" fa l'offerta, così due persone non si invitano a vicenda nello stesso istante.
 
-import { acceptOffer, createOffer, NetHub, newNonce, PROTOCOL, waitOpen, type HubStatus, type SeekInfo, type SigBody, type Via } from './net';
+import { acceptOffer, cleanSeek, createOffer, NetHub, newNonce, PROTOCOL, waitOpen, type HubStatus, type SeekInfo, type SigBody, type Via } from './net';
 import { relayLink } from './relay';
 
 export interface Seeker {
@@ -10,6 +10,7 @@ export interface Seeker {
   seek: SeekInfo;
   via: Set<Via>;
   lastSeen: number;
+  firstSeen: number;
 }
 
 export interface MatchFound {
@@ -39,6 +40,8 @@ const CHANNEL_TIMEOUT = 25000;
 const DIRECT_TIMEOUT = 10000; // oltre, la connessione diretta non si aprirà più: si passa dai relay
 const RELAY_REPLY_TIMEOUT = 12000;
 const NET_REPUBLISH = 15000; // l'annuncio sui relay scade dopo 45 s
+
+const renewed = (s: Seeker) => s.lastSeen - s.firstSeen > 8000;
 
 export class Matchmaker {
   private hub: NetHub;
@@ -115,23 +118,25 @@ export class Matchmaker {
       s.seek = seek;
       s.via.add(via);
       s.lastSeen = Date.now();
-    } else this.seekers.set(pk, { pk, seek, via: new Set([via]), lastSeen: Date.now() });
+    } else this.seekers.set(pk, { pk, seek, via: new Set([via]), lastSeen: Date.now(), firstSeen: Date.now() });
   }
 
+  private sameRoom(seek: SeekInfo) {
+    return seek.tc === this.me.tc && (seek.code ?? '') === (this.me.code ?? '');
+  }
+
+  // la tolleranza cresce con la nostra attesa: l'orologio dell'altro non c'entra
   private compatible(s: Seeker) {
-    if (!this.alive(s) || s.seek.tc !== this.me.tc) return false;
-    if ((s.seek.code ?? '') !== (this.me.code ?? '')) return false;
-    if (this.me.code) return true;
-    const elapsed = (Date.now() - Math.min(this.me.started, s.seek.started)) / 1000;
-    return Math.abs(s.seek.elo - this.me.elo) <= eloTolerance(elapsed);
+    if (!this.alive(s) || !this.sameRoom(s.seek)) return false;
+    return !!this.me.code || Math.abs(s.seek.elo - this.me.elo) <= eloTolerance((Date.now() - this.me.started) / 1000);
   }
 
   private tick() {
     this.emit('searching');
     if (this.busy || this.stopped) return;
     const cands = [...this.seekers.values()]
-      .filter((s) => this.compatible(s) && this.hub.pk < s.pk && (this.tried.get(s.pk) ?? 0) < Date.now())
-      .sort((a, b) => (b.via.has('lan') ? 1 : 0) - (a.via.has('lan') ? 1 : 0) || Math.abs(a.seek.elo - this.me.elo) - Math.abs(b.seek.elo - this.me.elo));
+      .filter((s) => this.compatible(s) && (this.hub.pk < s.pk || Date.now() - s.firstSeen > 10000) && (this.tried.get(s.pk) ?? 0) < Date.now())
+      .sort((a, b) => (b.via.has('lan') ? 1 : 0) - (a.via.has('lan') ? 1 : 0) || (renewed(b) ? 1 : 0) - (renewed(a) ? 1 : 0) || Math.abs(a.seek.elo - this.me.elo) - Math.abs(b.seek.elo - this.me.elo));
     if (cands.length) void this.invite(cands[0]);
   }
 
@@ -148,6 +153,7 @@ export class Matchmaker {
     const nonce = newNonce();
     let pc: RTCPeerConnection | null = null;
     let reason: 'busy' | 'fail' = 'fail';
+    let silent = false;
     try {
       const o = await createOffer();
       pc = o.pc;
@@ -156,11 +162,12 @@ export class Matchmaker {
         this.pending = { pk: s.pk, nonce, resolve };
         setTimeout(() => resolve(null), INVITE_TIMEOUT);
       });
-      await this.hub.sendSig(s.pk, { kind: 'invite', sdp: o.sdp, nonce }, via);
+      await this.hub.sendSig(s.pk, { kind: 'invite', sdp: o.sdp, nonce, seek: this.me }, via);
       const a = await answer;
       this.pending = null;
       if (this.stopped) throw new Error('annullato');
       if (a?.kind === 'busy') reason = 'busy';
+      silent = !a;
       if (!a || a.kind !== 'answer' || !a.sdp) throw new Error(a?.kind === 'busy' ? 'occupato' : 'nessuna risposta');
       await pc.setRemoteDescription({ type: 'answer', sdp: a.sdp });
       const ok = await waitOpen(o.channel, DIRECT_TIMEOUT);
@@ -187,7 +194,8 @@ export class Matchmaker {
       this.pending = null;
       // avvisa l'altro, così non resta ad aspettare un canale che non si aprirà mai
       if (reason !== 'busy') void this.hub.sendSig(s.pk, { kind: 'cancel', nonce }, via);
-      if (!this.stopped) this.release(s.pk, reason === 'busy' ? 4000 : 6000);
+      // nessuna risposta: probabilmente non c'è più, meglio passare ad altri per un po'
+      if (!this.stopped) this.release(s.pk, reason === 'busy' ? 4000 : silent ? 30000 : 6000);
     }
   }
 
@@ -212,10 +220,12 @@ export class Matchmaker {
     const key = pk + ':' + body.nonce;
     if (this.seenInvites.has(key)) return;
     this.seenInvites.add(key);
-    const s = this.seekers.get(pk);
+    // l'invito porta i dati di chi invita, nel caso il suo annuncio non ci sia ancora arrivato
+    const invited = cleanSeek(body.seek);
+    const s = this.seekers.get(pk) ?? (invited ? { pk, seek: invited, via: new Set<Via>([via]), lastSeen: Date.now(), firstSeen: Date.now() } : undefined);
     const viaSet = s ? new Set([...s.via, via]) : new Set<Via>([via]);
-    // accetta solo se anche noi lo consideriamo compatibile e siamo liberi
-    if (this.busy || !s || !this.compatible(s) || pk > this.hub.pk) {
+    // l'Elo l'ha già valutato chi invita: qui contano cadenza, codice ed essere liberi
+    if (this.busy || !s || !this.sameRoom(s.seek)) {
       await this.hub.sendSig(pk, { kind: 'busy', nonce: body.nonce }, viaSet);
       return;
     }
