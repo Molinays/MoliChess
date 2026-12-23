@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { PIECE_IMG } from './pieces';
 import { capturedPieces, sanIt, winProb } from '../lib/chess';
 import { useSettings } from '../lib/storage';
@@ -89,7 +89,6 @@ export function MoveList({
 }) {
   const s = useSettings();
   const rows: { no: number; w?: number; b?: number }[] = [];
-  const blackFirst = startPly % 2 === 1;
   moves.forEach((_, i) => {
     const absPly = startPly + i;
     const no = Math.floor(absPly / 2) + 1;
@@ -99,18 +98,33 @@ export function MoveList({
       rows[rows.length - 1].b = i;
     }
   });
-  void blackFirst;
+  // si segue la mossa corrente solo quando cambia: gli orologi ridisegnano la lista dieci volte al secondo
+  // e altrimenti non si riuscirebbe a scorrerla
+  const list = useRef<HTMLDivElement>(null);
+  const show = (sel: string) => {
+    // scorre solo la lista, non il pannello: il commento del coach deve restare dov'è
+    const box = list.current;
+    const el = box?.querySelector(sel);
+    if (!box || !el) return;
+    const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
+    if (r.top < b.top) box.scrollTop -= b.top - r.top;
+    else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom;
+  };
+  useEffect(() => show('.mv.cur'), [current, moves.length]);
+  useEffect(() => {
+    if (result) show('.mv-result');
+  }, [!!result]);
   const cell = (i?: number) =>
     i === undefined ? (
       <span className="mv empty">…</span>
     ) : (
-      <button className={'mv' + (current === i + 1 ? ' cur' : '')} onClick={() => onSelect(i + 1)} ref={current === i + 1 ? (el) => el?.scrollIntoView({ block: 'nearest' }) : undefined}>
+      <button className={'mv' + (current === i + 1 ? ' cur' : '')} onClick={() => onSelect(i + 1)}>
         {classes?.[i] && <ClassIcon cls={classes[i]!} size={14} />}
         {sanIt(moves[i], s.italianNotation)}
       </button>
     );
   return (
-    <div className="movelist">
+    <div className="movelist" ref={list}>
       {rows.map((r) => (
         <div className="mvrow" key={r.no}>
           <span className="mvno">{r.no}.</span>
@@ -120,7 +134,7 @@ export function MoveList({
       ))}
       {!moves.length && !result && <div className="muted small pad">Nessuna mossa.</div>}
       {result && (
-        <div className="mv-result" ref={(el) => el?.scrollIntoView({ block: 'nearest' })}>
+        <div className="mv-result">
           {result.score}
           <span>{result.text}</span>
         </div>

@@ -8,13 +8,13 @@ import { svgSrc } from '../components/art/svg';
 import { profileAvatarSrc } from '../lib/avatar';
 import { startReview } from '../lib/bgReview';
 import { Icon } from '../components/Icon';
-import { BOTS, botAvatar, botChat, botMove, customBot, thinkDelay, type Bot } from '../engine/bots';
+import { BOTS, botAvatar, botChat, botMove, moveBudget, customBot, thinkDelay, type Bot } from '../engine/bots';
 import { getAnalysisEngine, getBotEngine, getFxEngine } from '../engine/stockfish';
 import { isBrilliantLive } from '../engine/review';
 import { triggerBrilliant } from '../components/BrilliantFx';
-import { START_FEN, lineToWhiteCp, parseUci, sanIt, validateFen } from '../lib/chess';
+import { START_FEN, lineToWhiteCp, parseUci, pgnName, sanIt, validateFen } from '../lib/chess';
 import { play, playMoveSound } from '../lib/sound';
-import { eloUpdate, markActivity, profileStore, saveGame, settingsStore, uid, useProfile, useSettings, type SavedGame } from '../lib/storage';
+import { dayKey, eloUpdate, markActivity, profileStore, saveGame, settingsStore, uid, useProfile, useSettings, type SavedGame } from '../lib/storage';
 import { findOpening } from '../lib/openings';
 import { useNav } from '../App';
 
@@ -95,7 +95,12 @@ export function Play({ botId }: { botId?: string }) {
         setFenError(err);
         return;
       }
-      sf = new Chess(startFenInput.trim()).fen();
+      const c = new Chess(startFenInput.trim());
+      if (c.isGameOver()) {
+        setFenError('in questa posizione la partita è già finita');
+        return;
+      }
+      sf = c.fen();
     }
     const pc = colorChoice === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : colorChoice;
     gameToken.current++;
@@ -136,9 +141,9 @@ export function Play({ botId }: { botId?: string }) {
       const blackName = isBot ? (playerColor === 'b' ? settings.playerName.trim() || 'Tu' : bot.name) : 'Nero';
       chess.setHeader('Event', isBot ? 'Partita contro bot' : 'Partita locale');
       chess.setHeader('Site', 'MoliChess');
-      chess.setHeader('Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.'));
-      chess.setHeader('White', whiteName);
-      chess.setHeader('Black', blackName);
+      chess.setHeader('Date', dayKey().replace(/-/g, '.'));
+      chess.setHeader('White', pgnName(whiteName));
+      chess.setHeader('Black', pgnName(blackName));
       chess.setHeader('Result', res);
       if (tc.base) chess.setHeader('TimeControl', `${tc.base}+${tc.inc}`);
       const id = uid();
@@ -214,7 +219,12 @@ export function Play({ botId }: { botId?: string }) {
     setViewPly(next.sans.length);
     setHintArrow(null);
     playMoveSound(m);
-    if (clocks && tc.inc) setClocks((cl) => (cl ? { ...cl, [m.color]: cl[m.color] + tc.inc * 1000 } : cl));
+    const cl = clocksRef.current;
+    if (cl && tc.inc) {
+      // si aggiorna anche il riferimento: il prossimo scatto dell'orologio parte da lì e perderebbe l'incremento
+      clocksRef.current = { ...cl, [m.color]: cl[m.color] + tc.inc * 1000 };
+      setClocks(clocksRef.current);
+    }
     lastTick.current = performance.now();
     if (by === 'bot' && m.san.includes('+') && Math.random() < 0.25) setChat(botChat(bot, 'check'));
     // mossa brillante: esplosione e scritta (solo per le tue mosse contro il bot)
@@ -246,7 +256,8 @@ export function Play({ botId }: { botId?: string }) {
     const t0 = performance.now();
     const history = g.startFen === START_FEN ? g.sans : [];
     const b = g.startFen === START_FEN ? bot : { ...bot, bookDepth: 0 };
-    botMove(getBotEngine(), fen, b, history)
+    const budget = clocks ? moveBudget(clocks[turn], tc.inc * 1000) : undefined;
+    botMove(getBotEngine(), fen, b, history, { startFen: g.startFen, ucis: g.ucis, budget })
       .then((uci) => {
         const wait = Math.max(0, thinkDelay(bot, ply) - (performance.now() - t0));
         const clockWait = clocks && clocks[turn] < 15000 ? 0 : wait;
@@ -256,7 +267,7 @@ export function Play({ botId }: { botId?: string }) {
           applyRef.current(uci, 'bot');
         }, clockWait);
       })
-      .catch(() => setThinking(false));
+      .catch(() => { if (token === gameToken.current) setThinking(false); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, fen, mode, playerColor]);
 
@@ -318,10 +329,14 @@ export function Play({ botId }: { botId?: string }) {
   useEffect(() => {
     if (!showEval || phase === 'setup') return;
     const eng = getAnalysisEngine();
-    eng.stop();
+    eng.stop('eval');
     const f = shownFen;
     const stm = f.split(' ')[1] as 'w' | 'b';
-    eng.analyze(f, { depth: 14 }).then((r) => {
+    // a partita finita il motore non dà linee: la barra resterebbe sulla posizione di prima
+    const c = new Chess(f);
+    if (c.isCheckmate()) return setEvalCp(stm === 'w' ? { cp: -10000, mate: -1 } : { cp: 10000, mate: 1 });
+    if (c.isGameOver()) return setEvalCp({ cp: 0 });
+    eng.analyze(f, { depth: 14, tag: 'eval' }).then((r) => {
       const l = r.lines[0];
       if (l) setEvalCp({ cp: lineToWhiteCp(l, stm), mate: l.mate !== undefined ? (stm === 'w' ? l.mate : -l.mate) : undefined });
     }).catch(() => {});
@@ -342,29 +357,38 @@ export function Play({ botId }: { botId?: string }) {
   useEffect(() => () => { gameToken.current++; getBotEngine().stop(); }, []);
 
   // ---------- azioni ----------
+  const fenRef = useRef(fen);
+  fenRef.current = fen;
   const hint = async () => {
     if (turn !== playerColor && mode === 'bot') return;
     setUsedHelp(true);
     const r = await getAnalysisEngine().analyze(fen, { depth: 15 }).catch(() => null);
-    if (!r) return;
+    if (!r || fenRef.current !== fen) return; // nel frattempo si è mosso: la freccia sarebbe della posizione di prima
     const { from, to } = parseUci(r.bestmove);
     setHintArrow({ from, to, color: '#7fbf3f', opacity: 0.9 });
   };
 
-  const undo = () => {
-    if (phase !== 'playing') return;
-    gameToken.current++;
-    getBotEngine().stop();
-    setThinking(false);
-    setUsedHelp(true);
+  /** Semimossa a cui porta "Annulla", o -1 se non c'è niente da annullare. */
+  const undoTarget = () => {
+    if (phase !== 'playing' || !g.sans.length) return -1;
     let n = g.sans.length;
     if (mode === 'bot') {
       // torna all'ultima posizione in cui muovevi tu
       n -= 1;
       while (n > 0 && (g.fens[n].split(' ')[1] as 'w' | 'b') !== playerColor) n--;
       if (n < 0) n = 0;
-      if ((g.fens[n].split(' ')[1] as 'w' | 'b') !== playerColor) return;
+      if ((g.fens[n].split(' ')[1] as 'w' | 'b') !== playerColor) return -1;
     } else n = Math.max(0, n - 1);
+    return n;
+  };
+
+  const undo = () => {
+    const n = undoTarget();
+    if (n < 0) return;
+    gameToken.current++;
+    getBotEngine().stop();
+    setThinking(false);
+    setUsedHelp(true);
     const next = { startFen: g.startFen, fens: g.fens.slice(0, n + 1), sans: g.sans.slice(0, n), ucis: g.ucis.slice(0, n) };
     setG(next);
     setViewPly(n);
@@ -380,9 +404,11 @@ export function Play({ botId }: { botId?: string }) {
 
   const offerDraw = async () => {
     if (mode === 'locale') return finish('1/2-1/2', 'accordo', g);
+    const token = gameToken.current;
     const r = await getAnalysisEngine().analyze(fen, { depth: 12 }).catch(() => null);
     const stm = fen.split(' ')[1] as 'w' | 'b';
-    const cp = r?.lines[0] ? lineToWhiteCp(r.lines[0], stm) : 0;
+    if (!r?.lines[0] || fenRef.current !== fen || gameToken.current !== token) return;
+    const cp = lineToWhiteCp(r.lines[0], stm);
     const botCp = playerColor === 'w' ? -cp : cp;
     if (ply >= 30 && botCp < 60) {
       setChat('Accetto la patta.');
@@ -578,7 +604,7 @@ export function Play({ botId }: { botId?: string }) {
               {phase === 'playing' ? (
                 <>
                   {mode === 'bot' && allowHints && <button className="btn" onClick={hint} disabled={turn !== playerColor || viewing}><Icon name="hint" /> Suggerimento</button>}
-                  {(mode === 'locale' || allowUndo) && <button className="btn" onClick={undo} disabled={ply === 0}><Icon name="undo" /> Annulla</button>}
+                  {(mode === 'locale' || allowUndo) && <button className="btn" onClick={undo} disabled={undoTarget() < 0}><Icon name="undo" /> Annulla</button>}
                   <button className="btn" onClick={offerDraw} disabled={ply < 2}><Icon name="draw" /> Patta</button>
                   <button className="btn danger" onClick={() => (settings.confirmResign ? setConfirmResign(true) : resign())}><Icon name="flag" /> Abbandona</button>
                 </>
@@ -605,7 +631,7 @@ export function Play({ botId }: { botId?: string }) {
         </Modal>
       )}
 
-      {showResult && result && (
+      {phase === 'over' && showResult && result && (
         <GameEndModal
           result={result.result as '1-0' | '0-1' | '1/2-1/2'}
           reason={result.reason}

@@ -139,7 +139,8 @@ function synth(kind: SoundKind) {
 const PACK_KEY = 'molichess:soundpack';
 let pack: Record<string, string> = {};
 try {
-  pack = JSON.parse(localStorage.getItem(PACK_KEY) ?? '{}');
+  const raw = JSON.parse(localStorage.getItem(PACK_KEY) ?? '{}');
+  if (raw && typeof raw === 'object') pack = Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === 'string'));
 } catch {
   pack = {};
 }

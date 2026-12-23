@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { Board } from '../components/Board';
 import { Icon } from '../components/Icon';
@@ -12,7 +12,8 @@ import { useNav } from '../App';
 
 export function Openings({ name }: { name?: string }) {
   const [sel, setSel] = useState<Opening | null>(() => OPENINGS.find((o) => o.name === name) ?? null);
-  if (sel) return <OpeningDetail o={sel} onBack={() => setSel(null)} onPick={setSel} />;
+  // key: ogni linea riparte da capo (la mossa mostrata di quella prima può non esistere in questa)
+  if (sel) return <OpeningDetail key={sel.name} o={sel} onBack={() => setSel(null)} onPick={setSel} />;
   return <OpeningList onPick={setSel} />;
 }
 
@@ -93,7 +94,11 @@ function OpeningDetail({ o, onBack, onPick }: { o: Opening; onBack: () => void; 
   const [trainer, setTrainer] = useState<null | { color: 'w' | 'b'; ply: number; fen: string; errors: number; msg: string; done: boolean }>(null);
   const related = OPENINGS.filter((x) => x.family === o.family && x.name !== o.name).slice(0, 12);
 
+  const reply = useRef(0); // risposta in arrivo: va fermata se l'allenamento riparte o si chiude
+  useEffect(() => () => clearTimeout(reply.current), []);
+
   const startTrainer = (color: 'w' | 'b') => {
+    clearTimeout(reply.current);
     const t = { color, ply: 0, fen: states[0].fen, errors: 0, msg: 'Gioca la prima mossa della linea.', done: false };
     if (color === 'b') {
       // il bianco muove per primo
@@ -116,23 +121,24 @@ function OpeningDetail({ o, onBack, onPick }: { o: Opening; onBack: () => void; 
     }
     playMoveSound(m);
     let p = trainer.ply + 1;
-    if (p >= moves.length) {
+    const complete = () => {
       play('good');
       markActivity();
       profileStore.set((pr) => ({ ...pr, openingsPracticed: { ...pr.openingsPracticed, [o.name]: (pr.openingsPracticed[o.name] ?? 0) + 1 } }));
-      setTrainer({ ...trainer, ply: p, fen: c.fen(), done: true, msg: trainer.errors ? `Linea completata con ${trainer.errors} errori. Ripetila finché è perfetta!` : 'Perfetto! Linea completata senza errori.' });
+      const n = trainer.errors;
+      setTrainer({ ...trainer, ply: p, fen: c.fen(), done: true, msg: n ? `Linea completata con ${n === 1 ? 'un errore' : n + ' errori'}. Ripetila finché è perfetta!` : 'Perfetto! Linea completata senza errori.' });
+    };
+    if (p >= moves.length) {
+      complete();
       return true;
     }
     setTrainer({ ...trainer, ply: p, fen: c.fen(), msg: 'Bene!' });
-    setTimeout(() => {
+    reply.current = window.setTimeout(() => {
       const m2 = c.move(moves[p]);
       playMoveSound(m2);
       p++;
-      if (p >= moves.length) {
-        play('good');
-        profileStore.set((pr) => ({ ...pr, openingsPracticed: { ...pr.openingsPracticed, [o.name]: (pr.openingsPracticed[o.name] ?? 0) + 1 } }));
-        setTrainer((t) => t && { ...t, ply: p, fen: c.fen(), done: true, msg: 'Linea completata!' });
-      } else setTrainer((t) => t && { ...t, ply: p, fen: c.fen(), msg: 'Continua la linea.' });
+      if (p >= moves.length) complete();
+      else setTrainer((t) => t && { ...t, ply: p, fen: c.fen(), msg: 'Continua la linea.' });
     }, 400);
     return true;
   };
@@ -175,7 +181,7 @@ function OpeningDetail({ o, onBack, onPick }: { o: Opening; onBack: () => void; 
                 <div className="muted small" style={{ marginBottom: 6 }}>IDEE CHIAVE</div>
                 <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7, fontSize: 13 }}>{o.ideas.map((i, k) => <li key={k}>{i}</li>)}</ul>
               </div>
-              <div className="movelist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2 }}>
+              <div className="movelist" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, minHeight: 0, flexShrink: 0 }}>
                 {moves.map((m, i) => (
                   <button key={i} className={'mv' + (ply === i + 1 ? ' cur' : '')} onClick={() => setPly(i + 1)}>
                     {i % 2 === 0 && <span className="muted">{i / 2 + 1}.</span>}{sanIt(m, settings.italianNotation)}
@@ -198,7 +204,7 @@ function OpeningDetail({ o, onBack, onPick }: { o: Opening; onBack: () => void; 
           {trainer ? (
             <>
               <button className="btn primary" onClick={() => startTrainer(trainer.color)}><Icon name="retry" /> Ripeti</button>
-              <button className="btn" onClick={() => setTrainer(null)}>Chiudi allenamento</button>
+              <button className="btn" onClick={() => { clearTimeout(reply.current); setTrainer(null); }}>Chiudi allenamento</button>
             </>
           ) : (
             <>

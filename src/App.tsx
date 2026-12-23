@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { Component, createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { Home } from './pages/Home';
 import { Play } from './pages/Play';
 import { Online } from './pages/Online';
@@ -21,7 +21,7 @@ export type Route =
   | { page: 'online' }
   | { page: 'review'; gameId: string }
   | { page: 'analysis'; fen?: string; pgn?: string; gameId?: string; ply?: number }
-  | { page: 'puzzles'; mode?: 'rated' | 'rush' | 'theme' | 'mistakes'; theme?: string }
+  | { page: 'puzzles'; mode?: 'rated' | 'rush' | 'theme' | 'mistakes'; theme?: string; puzzleId?: string }
   | { page: 'learn'; stageId?: string; lessonId?: string }
   | { page: 'openings'; name?: string }
   | { page: 'archive' }
@@ -42,6 +42,22 @@ const NAV: { page: Route['page']; label: string; icon: IconName }[] = [
   { page: 'archive', label: 'Partite', icon: 'archive' },
   { page: 'stats', label: 'Statistiche', icon: 'stats' },
 ];
+
+/** Un errore in una pagina non deve svuotare tutta la finestra: il menu resta e si può andare altrove. */
+class PageGuard extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="page">
+        <div className="empty-state">Questa pagina ha avuto un problema. Scegline un'altra dal menu, oppure riaprila.</div>
+      </div>
+    );
+  }
+}
 
 export default function App() {
   // partita online lasciata a metà (app chiusa): si riapre direttamente lì per rientrare
@@ -88,17 +104,19 @@ export default function App() {
           </div>
         </aside>
         <main className="main" key={key}>
-          {route.page === 'home' && <Home />}
-          {route.page === 'play' && <Play botId={route.botId} />}
-          {route.page === 'online' && <Online />}
-          {route.page === 'review' && <Review gameId={route.gameId} />}
-          {route.page === 'analysis' && <Analysis fen={route.fen} pgn={route.pgn} gameId={route.gameId} ply={route.ply} />}
-          {route.page === 'puzzles' && <Puzzles mode={route.mode} theme={route.theme} />}
-          {route.page === 'learn' && <Learn stageId={route.stageId} lessonId={route.lessonId} />}
-          {route.page === 'openings' && <Openings name={route.name} />}
-          {route.page === 'archive' && <Archive />}
-          {route.page === 'stats' && <Stats />}
-          {route.page === 'settings' && <SettingsPage />}
+          <PageGuard>
+            {route.page === 'home' && <Home />}
+            {route.page === 'play' && <Play botId={route.botId} />}
+            {route.page === 'online' && <Online />}
+            {route.page === 'review' && <Review gameId={route.gameId} />}
+            {route.page === 'analysis' && <Analysis fen={route.fen} pgn={route.pgn} gameId={route.gameId} ply={route.ply} />}
+            {route.page === 'puzzles' && <Puzzles mode={route.mode} theme={route.theme} puzzleId={route.puzzleId} />}
+            {route.page === 'learn' && <Learn stageId={route.stageId} lessonId={route.lessonId} />}
+            {route.page === 'openings' && <Openings name={route.name} />}
+            {route.page === 'archive' && <Archive />}
+            {route.page === 'stats' && <Stats />}
+            {route.page === 'settings' && <SettingsPage />}
+          </PageGuard>
         </main>
         <BrilliantFx />
       </div>

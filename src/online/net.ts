@@ -82,12 +82,17 @@ const netNow = () => Math.floor((Date.now() + clockOffsetMs) / 1000);
 
 const rid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
+/** Nome ricevuto dalla rete: niente caratteri di controllo né marcatori che invertono la direzione del testo. */
+export function cleanName(s: string): string {
+  return s.slice(0, 200).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '').trim().slice(0, 24) || 'Giocatore';
+}
+
 export function cleanSeek(x: unknown): SeekInfo | null {
   if (!x || typeof x !== 'object') return null;
   const o = x as Record<string, unknown>;
   if (typeof o.name !== 'string' || typeof o.elo !== 'number' || typeof o.tc !== 'string') return null;
   return {
-    name: o.name.slice(0, 24).replace(/[\u0000-\u001f]/g, '') || 'Giocatore',
+    name: cleanName(o.name),
     elo: Math.max(100, Math.min(3500, Math.round(o.elo))),
     avatar: typeof o.avatar === 'string' && /^[a-z0-9_-]{1,24}$/.test(o.avatar) ? o.avatar : 'default',
     thumb: typeof o.thumb === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]{20,3000}$/.test(o.thumb) ? o.thumb : undefined,
@@ -121,6 +126,7 @@ export class NetHub {
   private convKeys = new Map<string, Uint8Array>();
   private seekAt = new Map<string, number>();
   private firstSeek = new Map<string, { created: number; at: number }>();
+  private closed = false;
   status: HubStatus = { relaysOk: 0, relaysTotal: 0, lan: 'off' };
   onSeek: (pk: string, seek: SeekInfo | null, via: Via) => void = () => {};
   onSig: (pk: string, body: SigBody, via: Via) => void = () => {};
@@ -137,6 +143,7 @@ export class NetHub {
   async start() {
     if (this.useNet && this.relays.length) {
       await Promise.race([syncClock(), new Promise((r) => setTimeout(r, 4000))]);
+      if (this.closed) return; // ricerca annullata durante l'attesa: niente connessioni orfane
       this.pool = new SimplePool({ enableReconnect: true });
       this.status.relaysTotal = this.relays.length;
       // margine largo: se l'orologio di uno dei due è sbagliato (server orario bloccato) si deve vedere lo stesso
@@ -203,7 +210,9 @@ export class NetHub {
         const { invoke } = await import('@tauri-apps/api/core');
         const { listen } = await import('@tauri-apps/api/event');
         await invoke('lan_start');
-        this.lanUnlisten = await listen<{ from: string; data: string }>('lan-msg', (e) => this.onLan(e.payload.data));
+        const off = await listen<{ from: string; data: string }>('lan-msg', (e) => this.onLan(e.payload.data));
+        if (this.closed) return off();
+        this.lanUnlisten = off;
         this.status.lan = 'on';
       } catch (e) {
         this.status.lan = 'error';
@@ -325,6 +334,7 @@ export class NetHub {
   }
 
   close() {
+    this.closed = true;
     this.subs.forEach((s) => s.close());
     this.subs = [];
     this.lanUnlisten?.();

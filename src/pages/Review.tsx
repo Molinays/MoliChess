@@ -4,7 +4,7 @@ import { Board, type Arrow } from '../components/Board';
 import { ClassIcon } from '../components/ClassIcon';
 import { EvalBar, EvalGraph, MoveList, NavButtons, PlayerBar } from '../components/Widgets';
 import { Icon } from '../components/Icon';
-import { CLASS_INFO, CLASS_ORDER, type MoveClass, type ReviewData } from '../engine/review';
+import { CLASS_INFO, CLASS_ORDER, moveNumber, type MoveClass, type ReviewData } from '../engine/review';
 import { BOTS, botAvatar } from '../engine/bots';
 import { COACH_AVATAR } from '../components/art/avatars';
 import { svgSrc } from '../components/art/svg';
@@ -24,6 +24,7 @@ export function Review({ gameId }: { gameId: string }) {
   const nav = useNav();
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState('');
+  const retryRun = useRef(0); // il controllo di una mossa vale solo finché non se ne prova un'altra
   const [ply, setPly] = useState(0);
   const [view, setView] = useState<'summary' | 'moves'>('summary');
   const [showBest, setShowBest] = useState(true);
@@ -31,18 +32,24 @@ export function Review({ gameId }: { gameId: string }) {
   const [retry, setRetry] = useState<{ ply: number; status: 'try' | 'ok' | 'ko' | 'checking'; fen: string; tried?: string } | null>(null);
   const cancelled = useRef(false);
 
-  const review = game?.review;
+  // le revisioni più vecchie possono essere senza dettaglio (tolto per fare spazio): si rifanno
+  const review = game?.review?.moves.length ? game.review : undefined;
   const startFen = game?.startFen ?? START_FEN;
-  const fens = useMemo(() => {
+  const line = useMemo(() => {
     if (!game) return [START_FEN];
     const c = new Chess(startFen);
     const out = [c.fen()];
-    for (const s of game.moves) {
-      c.move(s);
-      out.push(c.fen());
+    try {
+      for (const s of game.moves) {
+        c.move(s);
+        out.push(c.fen());
+      }
+    } catch {
+      return null; // mosse illegali nei dati salvati
     }
     return out;
   }, [game, startFen]);
+  const fens = line ?? [startFen];
 
   // la revisione può essere già partita a fine partita: si riusa lo stesso lavoro
   const follow = (job: NonNullable<ReturnType<typeof getReviewJob>>) => {
@@ -51,7 +58,7 @@ export function Review({ gameId }: { gameId: string }) {
     job.listeners.add(l);
     job.promise.then((r) => {
       job.listeners.delete(l);
-      if (cancelled.current) return;
+      if (cancelled.current || job.cancelled) return;
       setProgress(null);
       if (r) {
         markActivity();
@@ -67,7 +74,8 @@ export function Review({ gameId }: { gameId: string }) {
   };
 
   useEffect(() => {
-    if (game && !game.review && game.moves.length) {
+    cancelled.current = false;
+    if (game && line && !review && game.moves.length) {
       const job = getReviewJob(game.id);
       if (job) follow(job);
       else run();
@@ -89,6 +97,10 @@ export function Review({ gameId }: { gameId: string }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [review, fens.length]);
 
+  useEffect(() => {
+    if (!retry) retryRun.current++;
+  }, [retry]);
+
   // suono quando si avanza
   const prevPly = useRef(0);
   useEffect(() => {
@@ -100,6 +112,7 @@ export function Review({ gameId }: { gameId: string }) {
   }, [ply, fens, game]);
 
   if (!game) return <div className="page"><div className="empty-state">Partita non trovata.</div></div>;
+  if (!line) return <div className="page"><div className="empty-state">Questa partita contiene mosse non valide e non si può aprire.</div></div>;
 
   const mv = review && ply > 0 ? review.moves[ply - 1] : null;
   const classes = review?.moves.map((m) => m.cls);
@@ -122,6 +135,7 @@ export function Review({ gameId }: { gameId: string }) {
 
   const startRetry = (p: number) => {
     const m = review!.moves[p - 1];
+    retryRun.current++;
     setView('moves');
     setPly(p - 1);
     setRetry({ ply: p, status: 'try', fen: m.fenBefore });
@@ -135,17 +149,23 @@ export function Review({ gameId }: { gameId: string }) {
     const res = c.move(parseUci(uci));
     playMoveSound(res);
     setRetry({ ...retry, status: 'checking', fen: c.fen(), tried: uci });
-    let ok = uci === m.bestUci;
+    const run = ++retryRun.current;
+    let ok = uci === m.bestUci || c.isCheckmate();
     if (!ok) {
       const r = await getAnalysisEngine().analyze(c.fen(), { depth: Math.min(14, settings.reviewDepth) }).catch(() => null);
-      if (r?.lines[0]) {
-        const stm = c.turn();
-        const cp = lineToWhiteCp(r.lines[0], stm);
+      if (run !== retryRun.current) return true;
+      // nelle posizioni finite (stallo, patta) il motore non dà linee
+      if (r?.lines[0] || c.isGameOver()) {
+        const cp = r?.lines[0] ? lineToWhiteCp(r.lines[0], c.turn()) : 0;
         const mover = (x: number) => (m.color === 'w' ? winProb(x) : 1 - winProb(x));
         ok = mover(m.evalBefore) - mover(cp) < 0.05;
+      } else {
+        // controllo interrotto: non è un errore di chi gioca, si riprova
+        setRetry((rt) => (rt ? { ...rt, status: 'try', fen: m.fenBefore, tried: undefined } : rt));
+        return true;
       }
     }
-    setRetry((rt) => (rt ? { ...rt, status: ok ? 'ok' : 'ko' } : rt));
+    setRetry((rt) => (rt && rt.ply === retry.ply ? { ...rt, status: ok ? 'ok' : 'ko' } : rt));
     play(ok ? 'good' : 'bad');
     return true;
   };
@@ -365,7 +385,7 @@ function RetryBox({ retry, review, onNext, onShow, onAgain }: { retry: { ply: nu
     <div className={'status-box ' + (retry.status === 'ok' ? 'ok' : retry.status === 'ko' ? 'ko' : '')} style={{ flexDirection: 'column', alignItems: 'stretch' }}>
       <div className="row">
         <Icon name="retry" className="accent" />
-        <b>Impara dagli errori · mossa {Math.ceil(m.ply / 2)}</b>
+        <b>Impara dagli errori · mossa {moveNumber(m)}</b>
       </div>
       {retry.status === 'try' && <div>Nella partita hai giocato <b>{sanIt(m.san)}</b> ({CLASS_INFO[m.cls].label.toLowerCase()}). Trova una mossa migliore per {m.color === 'w' ? 'il Bianco' : 'il Nero'}.</div>}
       {retry.status === 'checking' && <div className="row"><span className="spinner" /> Controllo…</div>}
@@ -381,6 +401,7 @@ function RetryBox({ retry, review, onNext, onShow, onAgain }: { retry: { ply: nu
 }
 
 function evalLabel(cp: number, sign = false) {
+  if (Math.abs(cp) >= 10000) return '#';
   if (Math.abs(cp) >= 9000) return (cp > 0 ? (sign ? '+' : '') : '-') + 'M' + Math.max(1, Math.round((10000 - Math.abs(cp)) / 10));
   const v = (cp / 100).toFixed(1);
   return sign && cp > 0 ? '+' + v : cp < 0 && !sign ? v.slice(1) : v;

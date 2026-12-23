@@ -45,8 +45,23 @@ export function customBot(elo: number): Bot {
 
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);
 
+export interface BotGame {
+  /** posizione di partenza e mosse (UCI): così il motore vede le ripetizioni e non regala la patta quando vince */
+  startFen: string;
+  ucis: string[];
+  /** tempo che può usare per questa mossa, in ms (partite con l'orologio) */
+  budget?: number;
+}
+
+/** Tempo per una mossa in base all'orologio: anche il bot più lento deve arrivare in fondo alla partita. */
+export function moveBudget(clockMs: number, incMs: number): number {
+  return Math.max(40, Math.round(clockMs / 30 + incMs * 0.6));
+}
+
 /** Sceglie la mossa del bot. Restituisce UCI. */
-export async function botMove(engine: Engine, fen: string, bot: Bot, history: string[]): Promise<string> {
+export async function botMove(engine: Engine, fen: string, bot: Bot, history: string[], game?: BotGame): Promise<string> {
+  const think = (opts: { depth?: number; multipv?: number; movetime: number }) =>
+    engine.analyze(game?.startFen ?? fen, { ...opts, movetime: Math.min(opts.movetime, game?.budget ?? Infinity) }, game?.ucis);
   const chess = new Chess(fen);
   const legal = chess.moves({ verbose: true });
   if (legal.length === 1) return legal[0].lan;
@@ -76,13 +91,13 @@ export async function botMove(engine: Engine, fen: string, bot: Bot, history: st
     if (elo >= 3100) {
       engine.setOption('UCI_LimitStrength', false);
       engine.setOption('Skill Level', 20);
-      const r = await engine.analyze(fen, { movetime: 1500 });
+      const r = await think({ movetime: 1500 });
       return r.bestmove;
     }
     engine.setOption('Skill Level', 20);
     engine.setOption('UCI_LimitStrength', true);
     engine.setOption('UCI_Elo', Math.max(1320, Math.min(3190, elo)));
-    const r = await engine.analyze(fen, { movetime: elo > 2200 ? 900 : 600 });
+    const r = await think({ movetime: 900 });
     return r.bestmove;
   }
 
@@ -105,7 +120,7 @@ export async function botMove(engine: Engine, fen: string, bot: Bot, history: st
   const depth = elo >= 2600 ? 18 : elo >= 2300 ? 16 : Math.min(14, Math.round(4 + (elo / 1400) * 8)); // vede almeno le prese semplici
   const multipv = Math.min(legal.length, elo < 600 ? 12 : elo >= 2300 ? 4 : 8);
   // tetto di tempo: i bot forti non devono pensare più di qualche secondo
-  const r = await engine.analyze(fen, { depth, multipv, movetime: elo >= 1800 ? 2500 : 1500 });
+  const r = await think({ depth, multipv, movetime: elo >= 1800 ? 2500 : 1500 });
   const stm = chess.turn();
   const scored = r.lines.map((l) => ({ uci: l.pv[0], v: lineToWhiteCp(l, stm) * (stm === 'w' ? 1 : -1) }));
   if (!scored.length) return r.bestmove;

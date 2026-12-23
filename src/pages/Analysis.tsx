@@ -6,7 +6,7 @@ import { Icon } from '../components/Icon';
 import { PIECE_IMG } from '../components/pieces';
 import { getAnalysisEngine, type EngineLine } from '../engine/stockfish';
 import { describeMotif } from '../engine/review';
-import { FILES, START_FEN, formatEval, formatLine, lineToWhiteCp, parseUci, pvToSan, sanIt, validateFen } from '../lib/chess';
+import { FILES, START_FEN, formatEval, formatLine, lineToWhiteCp, parseUci, pvToSan, readPgn, sanIt, validateFen } from '../lib/chess';
 import { playMoveSound } from '../lib/sound';
 import { saveGame, uid, useGames, useSettings, settingsStore } from '../lib/storage';
 import { bookContinuations, findOpening } from '../lib/openings';
@@ -38,8 +38,7 @@ export function Analysis({ fen, pgn, gameId, ply: initialPly }: { fen?: string; 
     const g = gameId ? games.find((x) => x.id === gameId) : null;
     if (g) return buildLine(g.startFen ?? START_FEN, g.moves);
     if (pgn) {
-      const c = new Chess();
-      try { c.loadPgn(pgn); if (c.history().length) return buildLine(START_FEN, c.history()); } catch { /* */ }
+      try { const p = readPgn(pgn); if (p.sans.length) return buildLine(p.startFen, p.sans); } catch { /* */ }
       return buildLine(START_FEN, pgn.split(/\s+/).filter((t) => t && !/^\d+\./.test(t)));
     }
     return buildLine(fen ?? START_FEN, []);
@@ -61,14 +60,14 @@ export function Analysis({ fen, pgn, gameId, ply: initialPly }: { fen?: string; 
   // motore
   useEffect(() => {
     const eng = getAnalysisEngine();
-    eng.stop();
+    eng.stop('analysis');
     setLines([]);
     setDepth(0);
     if (!engineOn || gameOver) return;
     const t = setTimeout(() => {
-      eng.analyze(cur, { depth: 24, multipv: settings.analysisLines, onInfo: (ls, d) => { setLines(ls); setDepth(d); } }).catch(() => {});
+      eng.analyze(cur, { depth: 24, multipv: settings.analysisLines, tag: 'analysis', onInfo: (ls, d) => { setLines(ls); setDepth(d); } }).catch(() => {});
     }, 60);
-    return () => { clearTimeout(t); eng.stop(); };
+    return () => { clearTimeout(t); eng.stop('analysis'); };
   }, [cur, engineOn, settings.analysisLines, gameOver]);
 
   useEffect(() => {
@@ -224,23 +223,25 @@ function ImportDialog({ onClose, onLoad }: { onClose: () => void; onLoad: (l: Li
   const load = (andReview: boolean) => {
     const t = txt.trim();
     if (!t) return;
-    if (!validateFen(t)) return onLoad(buildLine(t, []));
-    const c = new Chess();
+    const fenErr = validateFen(t);
+    if (!fenErr) return onLoad(buildLine(t, []));
+    if (/^([pnbrqkPNBRQK1-8]+\/){7}/.test(t)) return setErr('FEN non valido: ' + fenErr + '.');
+    let g;
     try {
-      c.loadPgn(t);
+      g = readPgn(t);
     } catch (e) {
-      return setErr('PGN o FEN non valido: ' + (e as Error).message);
+      return setErr('PGN o FEN non valido: ' + (e as Error).message + '.');
     }
-    const headers = c.getHeaders();
-    const startFen = headers.FEN ?? START_FEN;
-    const sans = c.history();
+    const { headers, startFen, sans } = g;
     if (andReview) {
+      if (!sans.length) return setErr('Questa partita non ha mosse da rivedere.');
       const id = uid();
+      const name = (n: string | undefined, def: string) => (n && n !== '?' ? n : def);
       saveGame({
-        id, date: Date.now(), white: headers.White ?? 'Bianco', black: headers.Black ?? 'Nero',
-        whiteElo: headers.WhiteElo ? +headers.WhiteElo : undefined, blackElo: headers.BlackElo ? +headers.BlackElo : undefined,
+        id, date: Date.now(), white: name(headers.White, 'Bianco'), black: name(headers.Black, 'Nero'),
+        whiteElo: +headers.WhiteElo || undefined, blackElo: +headers.BlackElo || undefined,
         result: (['1-0', '0-1', '1/2-1/2'].includes(headers.Result) ? headers.Result : '*') as '1-0',
-        termination: 'importata', pgn: t, startFen: headers.FEN, moves: sans, mode: 'importata',
+        termination: 'importata', pgn: g.pgn, startFen: startFen === START_FEN ? undefined : startFen, moves: sans, mode: 'importata',
       });
       nav({ page: 'review', gameId: id });
       return;
@@ -250,7 +251,7 @@ function ImportDialog({ onClose, onLoad }: { onClose: () => void; onLoad: (l: Li
   return (
     <Modal onClose={onClose} wide>
       <h2>Importa PGN o FEN</h2>
-      <p className="muted" style={{ margin: 0 }}>Incolla una partita (PGN, anche da chess.com o lichess) oppure una posizione FEN.</p>
+      <p className="muted" style={{ margin: 0 }}>Incolla una partita (PGN, anche da chess.com o lichess) oppure una posizione FEN. Se ci sono più partite si apre la prima.</p>
       <textarea rows={12} value={txt} onChange={(e) => { setTxt(e.target.value); setErr(''); }} placeholder={'[Event "..."]\n1. e4 e5 2. Nf3 ...'} className="mono" />
       {err && <div className="bad small">{err}</div>}
       <div className="row">

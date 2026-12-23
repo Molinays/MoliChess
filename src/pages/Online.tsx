@@ -10,13 +10,13 @@ import { GameEndModal, kingBadgesFor, reasonText, type Termination } from '../co
 import { Icon } from '../components/Icon';
 import { Flag } from '../components/Flag';
 import { START_FEN, formatEval, parseUci, sanIt } from '../lib/chess';
+import { recordOnline, settleExpired, tcParse } from '../online/record';
 import { play, playMoveSound } from '../lib/sound';
-import { eloUpdate, markActivity, profileStore, saveGame, settingsStore, uid, useProfile, useSettings, type SavedGame } from '../lib/storage';
+import { gamesStore, markActivity, profileStore, settingsStore, uid, useProfile, useSettings } from '../lib/storage';
 import { avatarThumb, profileAvatarSrc, safeRemoteAvatar } from '../lib/avatar';
-import { startReview } from '../lib/bgReview';
 import { findOpening } from '../lib/openings';
 import { Matchmaker, startReconnect, type MatchFound, type SearchStatus } from '../online/matchmaker';
-import { NetHub, PROTOCOL, type SeekInfo } from '../online/net';
+import { NetHub, PROTOCOL, cleanName, type SeekInfo } from '../online/net';
 import { REJOIN_MS, clearActive, fromHex, loadActive, saveActive, toHex, type ActiveGame } from '../online/active';
 import { Session, type GameMsg } from '../online/session';
 import { useNav } from '../App';
@@ -31,10 +31,6 @@ const TCS = [
   { id: '15+10', label: '15 | 10', cat: 'Rapid' },
   { id: '30+0', label: '30 min', cat: 'Classica' },
 ];
-const tcParse = (id: string) => {
-  const [b, i] = id.split('+').map(Number);
-  return { base: b * 60 * 1000, inc: (i || 0) * 1000 };
-};
 const tcLabel = (id: string) => TCS.find((t) => t.id === id)?.label ?? id;
 
 type Phase = 'lobby' | 'searching' | 'found' | 'playing' | 'over';
@@ -111,12 +107,25 @@ export function Online() {
   const rejoining = useRef(false);
   const [rejoinUi, setRejoinUi] = useState(false);
   const flags = useRef({ net: useNet, lan: useLan });
+  const alive = useRef(true); // false dopo l'uscita dalla pagina: nessun timer deve far ripartire una ricerca
+  const preparing = useRef(false);
+  /** orologi all'inizio del turno in corso: chi muove non può averne di più di così (più l'incremento) */
+  const turnStart = useRef({ w: 0, b: 0 });
+  /** semimossa in cui ho offerto la patta (null = nessuna offerta valida) */
+  const drawSentAt = useRef<number | null>(null);
+  const rematchSent = useRef(false);
+  /** ultima parola detta a fine partita: se la connessione era caduta si ripete quando torna */
+  const lastWord = useRef<GameMsg | null>(null);
   flags.current = { net: useNet, lan: useLan };
 
   // ---------- ricerca ----------
   const search = async () => {
+    if (preparing.current) return; // doppio clic: due ricerche insieme si troverebbero a vicenda
+    preparing.current = true;
     const s = settingsStore.value;
     const thumb = await avatarThumb(s.avatar);
+    preparing.current = false;
+    if (!alive.current) return;
     const me: SeekInfo = {
       name: s.playerName.trim() || 'Giocatore',
       elo: profileStore.value.onlineRating,
@@ -163,6 +172,7 @@ export function Online() {
     const f = match.current;
     match.current = null;
     if (f) setTimeout(() => f.hub.close(), 800);
+    if (!alive.current) return;
     setOpp(null);
     setPing(null);
     setNotice(why + ' Torno in ricerca…');
@@ -229,7 +239,12 @@ export function Online() {
     const t = tcParse(tcId);
     setG({ id: gameId, myColor, tc: tcId, fens: [START_FEN], sans: [], ucis: [] });
     setViewPly(0);
-    setClocks({ w: t.base, b: t.base });
+    clocksRef.current = turnStart.current = { w: t.base, b: t.base };
+    setClocks(clocksRef.current);
+    drawSentAt.current = null;
+    rematchSent.current = false;
+    lastWord.current = null;
+    setDisconnected(null);
     setPremoves([]);
     setResult(null);
     setShowResult(false);
@@ -252,53 +267,7 @@ export function Online() {
     setPremoves([]);
     setDrawOffer('none');
     play('game-end');
-    const o = oppRef.current!;
-    const s = settingsStore.value;
-    const myName = s.playerName || 'Giocatore';
-    const myElo = profileStore.value.onlineRating;
-    const chess = new Chess();
-    for (const san of state.sans) chess.move(san);
-    const white = state.myColor === 'w' ? myName : o.name;
-    const black = state.myColor === 'b' ? myName : o.name;
-    chess.setHeader('Event', assisted.current ? 'Partita online (con aiuti)' : 'Partita online');
-    chess.setHeader('Site', 'MoliChess P2P');
-    chess.setHeader('Date', new Date().toISOString().slice(0, 10).replace(/-/g, '.'));
-    chess.setHeader('White', white);
-    chess.setHeader('Black', black);
-    chess.setHeader('WhiteElo', String(state.myColor === 'w' ? myElo : o.elo));
-    chess.setHeader('BlackElo', String(state.myColor === 'b' ? myElo : o.elo));
-    chess.setHeader('Result', res);
-    chess.setHeader('TimeControl', (() => { const t = tcParse(state.tc); return `${t.base / 1000}+${t.inc / 1000}`; })());
-    let delta: number | undefined;
-    const rated = state.sans.length >= 2 && reason !== 'annullata' && !assisted.current;
-    if (rated) {
-      const score = res === '1/2-1/2' ? 0.5 : (res === '1-0') === (state.myColor === 'w') ? 1 : 0;
-      const nr = eloUpdate(myElo, o.elo, score, profileStore.value.onlineHistory.length);
-      delta = nr - myElo;
-      profileStore.set((p) => ({ ...p, onlineRating: nr, onlineHistory: [...p.onlineHistory, { t: Date.now(), r: nr }] }));
-    }
-    if (state.sans.length) {
-      const game: SavedGame = {
-        id: state.id,
-        date: Date.now(),
-        white,
-        black,
-        whiteElo: state.myColor === 'w' ? myElo : o.elo,
-        blackElo: state.myColor === 'b' ? myElo : o.elo,
-        result: res,
-        termination: reason,
-        pgn: chess.pgn(),
-        moves: state.sans,
-        mode: 'online',
-        playerColor: state.myColor,
-        timeControl: state.tc,
-        opening: findOpening(state.sans)?.name,
-        oppAvatar: o.avatar && o.avatar.length > HELLO_AVATAR_MAX ? o.thumb ?? 'default' : o.avatar,
-        assisted: assisted.current || undefined,
-      };
-      saveGame(game);
-      if (state.sans.length >= 2) startReview(state.id, START_FEN, state.sans, s.reviewDepth);
-    }
+    const delta = recordOnline({ id: state.id, myColor: state.myColor, tc: state.tc, sans: state.sans, opp: oppRef.current!, result: res, reason, assisted: assisted.current });
     setResult({ result: res, reason, gameId: state.id, delta });
     setTimeout(() => {
       if (finishedId.current === state.id) setShowResult(true);
@@ -347,7 +316,7 @@ export function Online() {
     const cl = clocksRef.current!;
     const mine = cl[st.myColor] + inc;
     const nc = { ...cl, [st.myColor]: mine };
-    clocksRef.current = nc;
+    clocksRef.current = turnStart.current = nc;
     setClocks(nc);
     lastTick.current = performance.now();
     gRef.current = r.next;
@@ -365,8 +334,10 @@ export function Online() {
     const st = gRef.current;
     switch (m.t) {
       case 'hello':
+        // solo prima di cominciare: a partita iniziata nome ed Elo non cambiano più
+        if (phaseRef.current === 'playing' || phaseRef.current === 'over') return;
         setOpp((o) => ({
-          name: typeof m.name === 'string' ? m.name.slice(0, 24) : o?.name ?? 'Avversario',
+          name: typeof m.name === 'string' ? cleanName(m.name) : o?.name ?? 'Avversario',
           elo: typeof m.elo === 'number' ? Math.max(100, Math.min(3500, Math.round(m.elo))) : o?.elo ?? 1200,
           avatar: safeRemoteAvatar(m.avatar) ?? o?.avatar,
           thumb: o?.thumb,
@@ -388,7 +359,7 @@ export function Online() {
         break;
       }
       case 'start':
-        if (match.current?.role === 'answerer' && typeof m.gameId === 'string' && phaseRef.current === 'found') {
+        if (match.current?.role === 'answerer' && typeof m.gameId === 'string' && /^[\w-]{1,40}$/.test(m.gameId) && !gamesStore.value.some((x) => x.id === m.gameId) && phaseRef.current === 'found') {
           const h = handshake.current;
           if (h) clearTimeout(h.timer);
           handshake.current = null;
@@ -411,8 +382,9 @@ export function Online() {
         }
         const oc = st.myColor === 'w' ? 'b' : 'w';
         const cl = clocksRef.current!;
-        const nc = { ...cl, [oc]: typeof m.clock === 'number' && m.clock >= 0 ? Math.min(m.clock, cl[oc] + tcParse(st.tc).inc + 1000) : cl[oc] };
-        clocksRef.current = nc;
+        const inc = tcParse(st.tc).inc;
+        const nc = { ...cl, [oc]: typeof m.clock === 'number' && m.clock >= 0 ? Math.min(m.clock, cl[oc] + inc + 1000, turnStart.current[oc] + inc) : cl[oc] };
+        clocksRef.current = turnStart.current = nc;
         setClocks(nc);
         lastTick.current = performance.now();
         gRef.current = r.next;
@@ -425,23 +397,37 @@ export function Online() {
       }
       case 'sync': {
         if (!st || m.gameId !== st.id || !Array.isArray(m.ucis)) return;
+        const back = rejoinClocks.current;
+        const inc = tcParse(st.tc).inc;
         // l'avversario è appena rientrato: gli mando mosse e orologi come li vedo io
         if (m.ask) sess.current?.send({ t: 'sync', gameId: st.id, ucis: st.ucis, clocks: clocksRef.current ?? undefined });
-        // sono io che rientro: prendo gli orologi dell'avversario, che ha continuato a contarli
-        else if (m.clocks && rejoinClocks.current && typeof m.clocks.w === 'number' && typeof m.clocks.b === 'number') {
+        // sono io che rientro: prendo gli orologi dell'avversario, che ha continuato a contarli (entro limiti plausibili)
+        else if (m.clocks && back && Number.isFinite(m.clocks.w) && Number.isFinite(m.clocks.b)) {
           rejoinClocks.current = false;
-          clocksRef.current = { w: m.clocks.w, b: m.clocks.b };
+          const cl = clocksRef.current!;
+          const his = m.clocks;
+          const fit = (c: 'w' | 'b') => Math.min(Math.max(his[c], c === st.myColor ? cl[c] - 10000 : 0), cl[c] + inc);
+          clocksRef.current = turnStart.current = { w: fit('w'), b: fit('b') };
           setClocks(clocksRef.current);
           lastTick.current = performance.now();
         }
-        // l'avversario ha più mosse di noi (messaggi persi durante una disconnessione)
-        if (m.ucis.length <= st.ucis.length) return;
-        let cur: Game = { ...st, fens: [START_FEN], sans: [], ucis: [] };
-        for (const u of m.ucis) {
+        // l'avversario ha più mosse di noi (messaggi persi durante una disconnessione). Le mosse già giocate non
+        // si riscrivono, e può mancarci solo la sua ultima: qualcuna in più solo se stiamo rientrando noi.
+        if (phaseRef.current !== 'playing') return;
+        const extra = m.ucis.length - st.ucis.length;
+        if (extra < 1 || extra > (back ? 4 : 1) || st.ucis.some((u, i) => m.ucis[i] !== u)) return;
+        if (!back && st.fens[st.fens.length - 1].split(' ')[1] === st.myColor) return;
+        let cur = st;
+        const nc = { ...clocksRef.current! };
+        for (const u of m.ucis.slice(st.ucis.length)) {
           const r = apply(cur, String(u));
           if (!r) return;
+          nc[r.m.color] += inc;
           cur = r.next;
         }
+        clocksRef.current = turnStart.current = nc;
+        setClocks(nc);
+        lastTick.current = performance.now();
         gRef.current = cur;
         setG(cur);
         setViewPly(cur.sans.length);
@@ -452,16 +438,25 @@ export function Online() {
         if (st && phaseRef.current === 'playing') finish(st.myColor === 'w' ? '1-0' : '0-1', 'abbandono', st);
         break;
       case 'abort':
-        if (st && phaseRef.current === 'playing') abortLocal(st);
+        if (!st || phaseRef.current !== 'playing') return;
+        // si annulla solo all'inizio (3 semimosse di margine per i messaggi che si incrociano): dopo è un abbandono
+        if (st.sans.length < 3) abortLocal(st);
+        else finish(st.myColor === 'w' ? '1-0' : '0-1', 'abbandono', st);
         break;
       case 'timeout':
       case 'flag':
         if (!st || phaseRef.current !== 'playing') return;
         if (m.t === 'timeout') finishOnTime(st, st.myColor === 'w' ? 'b' : 'w');
-        else finishOnTime(st, st.myColor);
+        // dice che il mio tempo è finito: vale solo se è quasi finito anche qui (i messaggi ci mettono un po')
+        else {
+          const moved = st.fens[st.fens.length - 1].split(' ')[1] !== st.myColor;
+          const mine = clocksRef.current![st.myColor] - (moved ? tcParse(st.tc).inc : 0);
+          if (mine <= (sess.current?.relayed ? 8000 : 3000)) finishOnTime(st, st.myColor);
+        }
         break;
       case 'illegal':
-        if (st && phaseRef.current === 'playing') finish(st.myColor === 'w' ? '0-1' : '1-0', 'mossa illegale', st);
+        // le mie mosse sono controllate prima di partire: se l'altro le rifiuta è lui che lascia la partita
+        if (st && phaseRef.current === 'playing') finish(st.myColor === 'w' ? '1-0' : '0-1', 'abbandono', st);
         break;
       case 'draw-offer':
         if (phaseRef.current === 'playing') {
@@ -470,17 +465,20 @@ export function Online() {
         }
         break;
       case 'draw-accept':
-        if (st && phaseRef.current === 'playing') finish('1/2-1/2', 'accordo', st);
+        // solo se l'ho offerta davvero, e da poco (un'offerta decade quando l'avversario muove)
+        if (st && phaseRef.current === 'playing' && drawSentAt.current !== null && st.sans.length - drawSentAt.current <= 2) finish('1/2-1/2', 'accordo', st);
         break;
       case 'draw-decline':
+        drawSentAt.current = null;
         setDrawOffer('none');
         break;
       case 'rematch-offer':
+        if (phaseRef.current !== 'over') return;
         setRematch('received');
         play('notify');
         break;
       case 'rematch-accept':
-        if (st) startRematch(st);
+        if (st && phaseRef.current === 'over' && rematchSent.current) startRematch(st);
         break;
       case 'rematch-decline':
         setRematch('declined');
@@ -503,6 +501,12 @@ export function Online() {
     clocksRef.current = z;
     setClocks(z);
     finish(canMate ? (loser === 'w' ? '0-1' : '1-0') : '1/2-1/2', 'tempo scaduto', st);
+  };
+
+  /** Messaggio che chiude la partita. */
+  const say = (m: GameMsg) => {
+    lastWord.current = m;
+    sess.current?.send(m);
   };
 
   const abortLocal = (st: Game) => {
@@ -538,6 +542,8 @@ export function Online() {
       stopReconnect.current = null;
       const cur = gRef.current;
       if (cur) sess.current?.send({ t: 'sync', gameId: cur.id, ucis: cur.ucis });
+      // partita chiusa mentre eravamo scollegati (abbandono, tempo, patta): l'altro non lo sa ancora
+      if (phaseRef.current === 'over' && lastWord.current) sess.current?.send(lastWord.current);
       if (sess.current) sendAvatar(sess.current);
     });
   };
@@ -560,9 +566,9 @@ export function Online() {
         setRejoinUi(false);
         if (!st || phaseRef.current !== 'playing') return;
         // nessuno è tornato in 30 secondi: annullata se non è ancora iniziata davvero, altrimenti
-        // vince chi è rimasto (e perde chi non è riuscito a rientrare)
+        // vince chi è rimasto (e perde chi non è riuscito a rientrare, o è senza rete)
         if (st.sans.length < 2) abortLocal(st);
-        else if (wasRejoining) finish(st.myColor === 'w' ? '0-1' : '1-0', 'disconnessione', st);
+        else if (wasRejoining || !navigator.onLine) finish(st.myColor === 'w' ? '0-1' : '1-0', 'disconnessione', st);
         else finish(st.myColor === 'w' ? '1-0' : '0-1', 'disconnessione', st);
       }
     }, 250);
@@ -576,6 +582,7 @@ export function Online() {
   useEffect(() => {
     if (phase !== 'playing' || !g || ply === 0) return;
     let flagSent = false;
+    let over = 0; // da quanto è a zero l'orologio dell'avversario
     const id = setInterval(() => {
       const t = performance.now();
       const dt = t - lastTick.current;
@@ -589,18 +596,19 @@ export function Online() {
       if (v <= 0) {
         if (turn === g.myColor) {
           clearInterval(id);
-          sess.current?.send({ t: 'timeout' });
+          say({ t: 'timeout' });
           finishOnTime(g, g.myColor);
           return;
         }
         // tempo dell'avversario finito: piccolo margine per la latenza, poi si reclama
+        over += Math.min(dt, -v);
         const n = { ...cl, [turn]: 0 };
         clocksRef.current = n;
         setClocks(n);
-        if (!flagSent && v < -Math.min(2000, 300 + (sess.current?.ping ?? 200) * 2)) {
+        if (!flagSent && over > Math.min(sess.current?.relayed ? 6000 : 2000, 300 + (sess.current?.ping ?? 200) * 2)) {
           flagSent = true;
           clearInterval(id);
-          sess.current?.send({ t: 'flag' });
+          say({ t: 'flag' });
           finishOnTime(g, turn);
         }
         return;
@@ -637,7 +645,7 @@ export function Online() {
     let dead = false;
     const fen = g.fens[ply];
     const eng = getAnalysisEngine();
-    eng.analyze(fen, { depth: 14, multipv: 3 }).then((r) => {
+    eng.analyze(fen, { depth: 14, multipv: 3, tag: 'assist' }).then((r) => {
       if (dead || !r.lines.length) return;
       const colors = ['#7fbf3f', '#e6c34a', '#e6a14a'];
       const arrows: Arrow[] = r.lines.slice(0, 3).map((l, i) => ({
@@ -647,7 +655,7 @@ export function Online() {
       try { san = sanIt(new Chess(fen).move(parseUci(r.bestmove)).san, settingsStore.value.italianNotation); } catch { /* ignora */ }
       setTips({ san, ev: formatEval(r.lines[0], turn), arrows });
     }).catch(() => {});
-    return () => { dead = true; eng.stop(); };
+    return () => { dead = true; eng.stop('assist'); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assist, phase, ply, g?.id, turn]);
 
@@ -691,7 +699,15 @@ export function Online() {
       sess.current?.close(phaseRef.current === 'playing');
     };
     window.addEventListener('beforeunload', onUnload);
+    alive.current = true;
     return () => {
+      alive.current = false;
+      const h = handshake.current;
+      if (h) {
+        clearTimeout(h.timer);
+        if (h.startTimer) clearTimeout(h.startTimer);
+        handshake.current = null;
+      }
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('beforeunload', onUnload);
       mm.current?.cancel();
@@ -711,6 +727,7 @@ export function Online() {
     const s = settingsStore.value;
     saveActive({
       id: st.id, myColor: st.myColor, tc: st.tc, ucis: st.ucis, clocks: cl, savedAt: Date.now(),
+      waiting: stopReconnect.current !== null && !rejoining.current && navigator.onLine,
       sk: toHex(f.hub.sk), role: f.role, peer: { ...f.peer, via: new Set() }, via: [...f.peer.via], opp: o.avatar && o.avatar.length > HELLO_AVATAR_MAX ? { ...o, avatar: o.thumb ?? 'default' } : o,
       relays: s.relays.split(/\s+/).map((r) => r.trim()).filter((r) => /^wss:\/\//.test(r)),
       net: flags.current.net, lan: flags.current.lan, assisted: assisted.current,
@@ -740,8 +757,11 @@ export function Online() {
     gRef.current = cur;
     setG(cur);
     setViewPly(cur.sans.length);
-    clocksRef.current = a.clocks;
+    clocksRef.current = turnStart.current = a.clocks;
     setClocks(a.clocks);
+    drawSentAt.current = null;
+    rematchSent.current = false;
+    lastWord.current = null;
     oppRef.current = a.opp;
     setOpp(a.opp);
     setUseNet(a.net);
@@ -778,6 +798,7 @@ export function Online() {
   useEffect(() => {
     // breve attesa: in sviluppo React monta la pagina due volte
     const t = setTimeout(() => {
+      settleExpired();
       const a = loadActive();
       if (a && phaseRef.current === 'lobby') void rejoin(a);
     }, 60);
@@ -789,6 +810,9 @@ export function Online() {
     sess.current?.close();
     sess.current = null;
     stopReconnect.current?.();
+    stopReconnect.current = null;
+    // il conto alla rovescia della partita vecchia non deve finire dentro la prossima
+    setDisconnected(null);
     clearActive();
     const f = match.current;
     match.current = null;
@@ -806,22 +830,23 @@ export function Online() {
     setConfirmResign(false);
     const st = gRef.current;
     if (!st) return;
-    sess.current?.send({ t: 'resign' });
+    say({ t: 'resign' });
     finish(st.myColor === 'w' ? '0-1' : '1-0', 'abbandono', st);
   };
   const abort = () => {
     const st = gRef.current;
     if (!st) return;
-    sess.current?.send({ t: 'abort' });
+    say({ t: 'abort' });
     abortLocal(st);
   };
   const offerDraw = () => {
     if (drawOffer === 'received') {
-      sess.current?.send({ t: 'draw-accept' });
+      say({ t: 'draw-accept' });
       finish('1/2-1/2', 'accordo', gRef.current!);
       return;
     }
     setDrawOffer('sent');
+    drawSentAt.current = gRef.current?.sans.length ?? null;
     sess.current?.send({ t: 'draw-offer' });
   };
   const askRematch = () => {
@@ -831,6 +856,7 @@ export function Online() {
       return;
     }
     setRematch('sent');
+    rematchSent.current = true;
     sess.current?.send({ t: 'rematch-offer' });
   };
 
@@ -968,7 +994,7 @@ export function Online() {
               kingBadges={kingBadges}
               arrows={assist && phase === 'playing' && !viewing && tips ? tips.arrows : []}
             />
-            {disconnected !== null && (
+            {disconnected !== null && phase === 'playing' && (
               <div className="board-toast">
                 {rejoinUi ? `Rientro in partita… ${Math.max(0, countdown)} s` : `Avversario disconnesso: attendo ${Math.max(0, countdown)} s…`}
               </div>

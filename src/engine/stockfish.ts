@@ -19,6 +19,8 @@ export interface AnalyzeOptions {
   movetime?: number;
   nodes?: number;
   multipv?: number;
+  /** chi chiede l'analisi: stop(tag) annulla solo le sue, senza interrompere il lavoro degli altri */
+  tag?: string;
   onInfo?: (lines: EngineLine[], depth: number) => void;
 }
 
@@ -34,20 +36,29 @@ interface Job {
 const ENGINE_URL = '/engine/stockfish-19-lite-single.js';
 
 export class Engine {
-  private worker: Worker;
-  private ready: Promise<void>;
+  private worker!: Worker;
+  private ready!: Promise<void>;
+  private dead = false;
   private queue: Job[] = [];
   private current: Job | null = null;
   private lines = new Map<number, EngineLine>();
   private lastDepth = 0;
   private listeners: ((l: string) => void)[] = [];
   private options: Record<string, string> = {};
+  private applied: Record<string, string> = {}; // già date al motore: da ridare se va riavviato
   private appliedMultiPv = 1;
 
   constructor() {
-    this.worker = new Worker(ENGINE_URL);
-    this.worker.onmessage = (e) => this.onLine(String(e.data));
-    this.ready = new Promise((res) => {
+    this.boot();
+  }
+
+  private boot() {
+    this.dead = false;
+    this.appliedMultiPv = 1;
+    this.options = { ...this.applied, ...this.options };
+    const w = (this.worker = new Worker(ENGINE_URL));
+    w.onmessage = (e) => this.onLine(String(e.data));
+    this.ready = new Promise((res, rej) => {
       const wait = (l: string) => {
         if (l === 'uciok') {
           this.send('setoption name Hash value 32');
@@ -57,8 +68,21 @@ export class Engine {
           res();
         }
       };
-      this.listeners.push(wait);
+      this.listeners = [wait];
+      // il motore si è chiuso: senza questo l'analisi in corso resterebbe appesa per sempre, e con lei la coda
+      w.onerror = (e) => {
+        e.preventDefault();
+        if (this.worker !== w || this.dead) return;
+        this.dead = true;
+        w.terminate();
+        rej(new Error('motore fermo'));
+        const job = this.current;
+        this.current = null;
+        job?.reject(new Error('motore fermo'));
+        void this.pump();
+      };
     });
+    this.ready.catch(() => {});
     this.send('uci');
   }
 
@@ -78,11 +102,13 @@ export class Engine {
     });
   }
 
-  /** Annulla tutto: la coda e l'analisi in corso (che risolve comunque con quello che ha). */
-  stop() {
-    for (const j of this.queue) j.reject(new CancelledError());
-    this.queue = [];
-    if (this.current) {
+  /** Annulla la coda e l'analisi in corso; con un tag, solo quelle chieste con quel tag. */
+  stop(tag?: string) {
+    const mine = (j: Job) => tag === undefined || j.opts.tag === tag;
+    const out = this.queue.filter(mine);
+    this.queue = this.queue.filter((j) => !mine(j));
+    for (const j of out) j.reject(new CancelledError());
+    if (this.current && mine(this.current)) {
       this.current.cancelled = true;
       this.send('stop');
     }
@@ -106,9 +132,22 @@ export class Engine {
     if (this.current || this.queue.length === 0) return;
     const job = this.queue.shift()!;
     this.current = job;
-    await this.ready;
+    if (this.dead) this.boot();
+    try {
+      await this.ready;
+    } catch {
+      return; // il motore non è partito: se ne occupa onerror
+    }
+    if (this.current !== job) return;
+    // annullata mentre il motore si avviava: lo "stop" è arrivato prima del "go" e non la fermerebbe più
+    if (job.cancelled) {
+      this.current = null;
+      job.reject(new CancelledError());
+      return void this.pump();
+    }
     const multipv = job.opts.multipv ?? 1;
     for (const [k, v] of Object.entries(this.options)) this.send(`setoption name ${k} value ${v}`);
+    this.applied = { ...this.applied, ...this.options };
     this.options = {};
     if (multipv !== this.appliedMultiPv) {
       this.send(`setoption name MultiPV value ${multipv}`);
@@ -131,6 +170,7 @@ export class Engine {
     const job = this.current;
     if (!job) return;
     if (line.startsWith('info ') && line.includes(' pv ')) {
+      if (job.cancelled) return; // righe in ritardo della posizione di prima
       const parsed = parseInfo(line);
       if (!parsed) return;
       if (parsed.multipv === 1 && parsed.depth < this.lastDepth) return;

@@ -220,7 +220,7 @@ export function Board({
   const [rightDrag, setRightDrag] = useState<{ from: string; to: string } | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<number | null>(null);
-  const dragRef = useRef<{ id: number; from: string; x: number; y: number; active: boolean; pre: boolean; wasSelected: boolean } | null>(null);
+  const dragRef = useRef<{ id: number; from: string; x: number; y: number; active: boolean; wasSelected: boolean } | null>(null);
 
   const realTurn = fen.split(' ')[1] as 'w' | 'b';
   const canMove = movable !== 'none' && (movable === 'both' || movable === realTurn);
@@ -302,8 +302,8 @@ export function Board({
     if (removed.length && dur > 0) {
       setGhosts((g) => [...g, ...removed]);
       const ids = new Set(removed.map((r) => r.id));
-      const t = setTimeout(() => setGhosts((g) => g.filter((x) => !ids.has(x.id))), dur + 40);
-      return () => clearTimeout(t);
+      // niente clearTimeout: con mosse ravvicinate i pezzi mangiati resterebbero in lista per sempre
+      setTimeout(() => setGhosts((g) => g.filter((x) => !ids.has(x.id))), dur + 40);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pieces]);
@@ -348,7 +348,7 @@ export function Board({
     if (sq && sq !== d.from && legalByFrom.get(d.from)?.some((m) => m.to === sq)) {
       skipAnim.current = d.id;
       if (el) el.style.zIndex = '';
-      attempt(d.from, sq, d.pre);
+      attempt(d.from, sq, canPremove); // l'avversario può aver mosso durante il trascinamento: non è più una premossa
       setSelected(null);
     } else if (el) {
       // torna alla casa di partenza con un'animazione
@@ -418,7 +418,7 @@ export function Board({
       const p = pieceAt(sq)!;
       const wasSelected = selected === sq;
       setSelected(sq);
-      dragRef.current = { id: p.id, from: sq, x: e.clientX, y: e.clientY, active: false, pre, wasSelected };
+      dragRef.current = { id: p.id, from: sq, x: e.clientX, y: e.clientY, active: false, wasSelected };
       window.addEventListener('pointermove', onWinMove);
       window.addEventListener('pointerup', onWinUp);
       window.addEventListener('pointercancel', onWinUp);
@@ -432,6 +432,7 @@ export function Board({
   useEffect(() => () => {
     window.removeEventListener('pointermove', onWinMove);
     window.removeEventListener('pointerup', onWinUp);
+    window.removeEventListener('pointercancel', onWinUp);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -461,7 +462,8 @@ export function Board({
       });
   };
 
-  const legalTargets = selected ? legalByFrom.get(selected) ?? [] : [];
+  // una promozione sono quattro mosse sulla stessa casa: un segno solo
+  const legalTargets = selected ? [...new Set((legalByFrom.get(selected) ?? []).map((m) => m.to))] : [];
   const checkSq = useMemo(() => {
     if (!chess) return null;
     try {
@@ -532,8 +534,8 @@ export function Board({
       })}
 
       {settings.showLegal &&
-        legalTargets.map((m) => (
-          <div key={m.to} className={'legal ' + (pieceAt(m.to) ? 'capture' : 'dot')} style={squareStyle(m.to)} />
+        legalTargets.map((to) => (
+          <div key={to} className={'legal ' + (pieceAt(to) ? 'capture' : 'dot')} style={squareStyle(to)} />
         ))}
 
       {ghosts.map((g) => {
@@ -581,7 +583,7 @@ export function Board({
             className="promo-box"
             style={{
               left: `${sqToXY(promo.to).x * 12.5}%`,
-              ...(sqToXY(promo.to).y === 0 ? { top: 0 } : { bottom: 0, flexDirection: 'column-reverse' }),
+              ...(sqToXY(promo.to).y === 0 ? { top: 0 } : { top: 'auto', bottom: 0, flexDirection: 'column-reverse' }),
             }}
           >
             {(['q', 'n', 'r', 'b'] as PieceSymbol[]).map((t) => (

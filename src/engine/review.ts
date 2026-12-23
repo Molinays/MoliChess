@@ -47,6 +47,9 @@ export interface MoveReview {
   phase: 'apertura' | 'mediogioco' | 'finale';
 }
 
+/** Numero di mossa come nella lista mosse (anche se la partita è cominciata col Nero al tratto). */
+export const moveNumber = (m: { ply: number; color: Color }) => Math.ceil(m.ply / 2) + (m.color === 'w' && m.ply % 2 === 0 ? 1 : 0);
+
 export interface ReviewData {
   depth: number;
   createdAt: number;
@@ -70,13 +73,15 @@ interface PosEval {
 
 const mover = (c: Color, whiteWp: number) => (c === 'w' ? whiteWp : 1 - whiteWp);
 
+const DRAWN: PosEval = { lines: [], best: '', whiteCp: 0, terminal: 'draw' };
+
 function evalPosition(fen: string): PosEval | null {
   const c = new Chess(fen);
   if (c.isCheckmate()) {
     const loser = c.turn();
     return { lines: [], best: '', whiteCp: loser === 'w' ? -10000 : 10000, terminal: 'mate', mate: 0 };
   }
-  if (c.isDraw() || c.isStalemate()) return { lines: [], best: '', whiteCp: 0, terminal: 'draw' };
+  if (c.isDraw() || c.isStalemate()) return DRAWN;
   return null;
 }
 
@@ -88,6 +93,7 @@ export async function reviewGame(
   depth: number,
   onProgress?: (done: number, total: number) => void,
   shouldStop?: () => boolean,
+  tag?: string,
 ): Promise<ReviewData> {
   // posizioni
   const chess = new Chess(startFen);
@@ -104,11 +110,12 @@ export async function reviewGame(
   const evals: PosEval[] = [];
   for (let i = 0; i < fens.length; i++) {
     if (shouldStop?.()) throw new Error('annullata');
-    const term = evalPosition(fens[i]);
+    // la patta per ripetizione dipende dalla partita, non dalla sola posizione
+    const term = i === fens.length - 1 && i > 0 && chess.isThreefoldRepetition() ? DRAWN : evalPosition(fens[i]);
     if (term) evals.push(term);
     else {
       const stm = fens[i].split(' ')[1] as Color;
-      const r = await engine.analyze(fens[i], { depth, multipv: 2 });
+      const r = await engine.analyze(fens[i], { depth, multipv: 2, tag });
       const top = r.lines[0] ?? { cp: 0, multipv: 1, depth: 0, pv: [r.bestmove] };
       evals.push({
         lines: r.lines,
@@ -381,7 +388,7 @@ function gameSummary(moves: MoveReview[], acc: { w: number; b: number }, counts:
   const turning = [...moves].sort((a, b) => Math.abs(winProb(b.evalAfter) - winProb(b.evalBefore)) - Math.abs(winProb(a.evalAfter) - winProb(a.evalBefore)))[0];
   parts.push(`Precisione: Bianco ${acc.w}%, Nero ${acc.b}%.`);
   if (counts.w.brilliant + counts.b.brilliant) parts.push(`Ci sono ${counts.w.brilliant + counts.b.brilliant} mosse brillanti!`);
-  if (worst.length) parts.push(`Errori decisivi: ${worst.length}. Il momento chiave è stato la mossa ${Math.ceil(turning.ply / 2)}${turning.color === 'b' ? '...' : '.'} ${sanIt(turning.san)}.`);
+  if (worst.length) parts.push(`Errori decisivi: ${worst.length}. Il momento chiave è stato la mossa ${moveNumber(turning)}${turning.color === 'b' ? '...' : '.'} ${sanIt(turning.san)}.`);
   else parts.push('Partita pulita, senza errori gravi.');
   return parts.join(' ');
 }

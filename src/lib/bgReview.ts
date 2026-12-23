@@ -30,6 +30,7 @@ export function startReview(id: string, startFen: string, moves: string[], depth
       job.listeners.forEach((l) => l());
     },
     () => job.cancelled,
+    'review-' + id,
   )
     .then((r) => {
       if (gamesStore.value.some((g) => g.id === id)) {
@@ -52,5 +53,5 @@ export function cancelReview(id: string) {
   if (!j) return;
   j.cancelled = true;
   jobs.delete(id);
-  getAnalysisEngine().stop();
+  getAnalysisEngine().stop('review-' + id);
 }

@@ -3,7 +3,7 @@ import { Icon } from '../components/Icon';
 import { Board } from '../components/Board';
 import { Stat } from '../components/Widgets';
 import { useNav } from '../App';
-import { useGames, useProfile, useSettings, currentStreak } from '../lib/storage';
+import { DEFAULT_PROFILE, dayKey, useGames, useProfile, useSettings, currentStreak } from '../lib/storage';
 import { BOTS } from '../engine/bots';
 import { currentStage } from './Learn';
 import { PUZZLES } from '../data/puzzles';
@@ -16,15 +16,18 @@ export function Home() {
   const stage = currentStage(p.rating);
   const nextLesson = stage.lessons.find((l) => !p.lessonsDone.includes(l.id)) ?? stage.lessons[0];
   const suggestedBot = BOTS.reduce((a, b) => (Math.abs(b.elo - (p.rating + 100)) < Math.abs(a.elo - (p.rating + 100)) ? b : a));
+  const today = dayKey();
+  // rating di inizio giornata: così risolvendo altri puzzle quello del giorno non cambia
+  const dailyRating = p.puzzleHistory.filter((h) => dayKey(new Date(h.t)) !== today).pop()?.r ?? (p.puzzleHistory.length ? DEFAULT_PROFILE.puzzleRating : p.puzzleRating);
   const daily = useMemo(() => {
     // puzzle del giorno: deterministico per data, vicino al rating
-    const d = new Date().toISOString().slice(0, 10);
     let h = 0;
-    for (const ch of d) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-    const pool = PUZZLES.filter((z) => Math.abs(z.rating - p.puzzleRating) < 300);
+    for (const ch of today) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    const pool = PUZZLES.filter((z) => Math.abs(z.rating - dailyRating) < 300);
     const list = pool.length ? pool : PUZZLES;
     return list[h % list.length];
-  }, [p.puzzleRating]);
+  }, [today, dailyRating]);
+  const dailyDone = p.solvedIds.includes(daily.id);
   const recent = games.slice(0, 5);
   const toReview = games.find((g) => !g.review && g.moves.length > 6);
   const streak = currentStreak(p.streakDays);
@@ -42,7 +45,7 @@ export function Home() {
             <button className="btn big" onClick={() => nav({ page: 'learn', lessonId: nextLesson.id })}><Icon name="learn" /> Continua il percorso</button>
           </div>
         </div>
-        <div className="card click" onClick={() => nav({ page: 'puzzles', mode: 'rated' })} style={{ display: 'flex', gap: 16 }}>
+        <div className="card click" onClick={() => nav({ page: 'puzzles', mode: 'rated', puzzleId: daily.id })} style={{ display: 'flex', gap: 16 }}>
           <div className="thumb" style={{ width: 170, flexShrink: 0 }}>
             <Board fen={daily.fen} orientation={daily.fen.split(' ')[1] === 'b' ? 'black' : 'white'} />
           </div>
@@ -50,7 +53,7 @@ export function Home() {
             <span className="tag accent">Puzzle del giorno</span>
             <h3>Muove il {daily.fen.split(' ')[1] === 'b' ? 'Nero' : 'Bianco'}</h3>
             <div className="muted small">Difficoltà circa {daily.rating}. Allena la tattica ogni giorno: è il modo più rapido per salire di livello.</div>
-            <span className="btn" style={{ marginTop: 'auto' }}>Risolvi <Icon name="play" size={14} /></span>
+            <span className="btn" style={{ marginTop: 'auto' }}>{dailyDone ? 'Risolto ✓' : 'Risolvi'} <Icon name="play" size={14} /></span>
           </div>
         </div>
       </div>

@@ -22,6 +22,9 @@ export type GameMsg =
   | { t: 'rematch-decline' }
   | { t: 'bye' };
 
+/** Oltre questa misura non è un messaggio di MoliChess (il più grande è un pezzo di foto, 12 KB, o la foto nel saluto). */
+const MAX_MSG = 64 * 1024;
+
 export class Session {
   ping: number | null = null;
   private pingId = 0;
@@ -47,8 +50,9 @@ export class Session {
   private attach() {
     this.ch.onmessage = (e) => {
       let m: GameMsg;
+      if (typeof e.data !== 'string' || e.data.length > MAX_MSG) return;
       try {
-        m = JSON.parse(String(e.data));
+        m = JSON.parse(e.data);
       } catch {
         return;
       }
@@ -56,7 +60,9 @@ export class Session {
       if (m.t === 'ping') return this.send({ t: 'pong', id: m.id, ts: m.ts });
       if (m.t === 'pong') {
         this.lastPong = Date.now();
-        this.ping = Math.max(1, Math.round(performance.now() - m.ts));
+        const ms = Math.round(performance.now() - m.ts);
+        if (!Number.isFinite(ms)) return;
+        this.ping = Math.max(1, ms);
         return this.onPing(this.ping);
       }
       this.lastPong = Date.now();

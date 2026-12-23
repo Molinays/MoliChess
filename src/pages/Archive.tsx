@@ -50,7 +50,7 @@ export function Archive() {
                 return (
                   <tr key={g.id} className="click" onClick={() => nav({ page: 'review', gameId: g.id })}>
                     <td><span className={'res ' + r.cls}>{r.txt}</span></td>
-                    <td><b>{g.white}</b>{g.whiteElo ? <span className="muted"> ({g.whiteElo})</span> : null} – <b>{g.black}</b>{g.blackElo ? <span className="muted"> ({g.blackElo})</span> : null}</td>
+                    <td style={{ overflowWrap: 'anywhere', minWidth: 180 }}><b>{g.white}</b>{g.whiteElo ? <span className="muted"> ({g.whiteElo})</span> : null} – <b>{g.black}</b>{g.blackElo ? <span className="muted"> ({g.blackElo})</span> : null}</td>
                     <td className="muted">{g.opening ?? '–'}</td>
                     <td>{Math.ceil(g.moves.length / 2)}</td>
                     <td>{g.review ? <span>{g.review.accuracy.w} / {g.review.accuracy.b}</span> : <span className="muted small">da analizzare</span>}</td>

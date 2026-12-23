@@ -216,8 +216,11 @@ export function ExerciseView({ ex, id }: { ex: Exercise; id: string }) {
   const [hint, setHint] = useState(false);
   const solver = ex.fen.split(' ')[1] as 'w' | 'b';
   const wasDone = p.exercisesDone.includes(id);
+  const [gaveUp, setGaveUp] = useState(false);
+  const reply = useRef(0); // risposta in arrivo, da fermare se si chiede la soluzione o si esce
+  useEffect(() => () => clearTimeout(reply.current), []);
 
-  const reset = () => { setFen(ex.fen); setStep(0); setStatus('play'); setLast(null); setHint(false); };
+  const reset = () => { setFen(ex.fen); setStep(0); setStatus('play'); setLast(null); setHint(false); setGaveUp(false); };
 
   const onMove = (uci: string) => {
     if (status !== 'play') return false;
@@ -239,7 +242,7 @@ export function ExerciseView({ ex, id }: { ex: Exercise; id: string }) {
       return true;
     }
     setStatus('ok');
-    setTimeout(() => {
+    reply.current = window.setTimeout(() => {
       const m2 = c.move(parseUci(ex.solution[step + 1]));
       setFen(c.fen());
       setLast([m2.from, m2.to]);
@@ -274,7 +277,7 @@ export function ExerciseView({ ex, id }: { ex: Exercise; id: string }) {
         {status === 'ko' && <div className="bad">Non è la mossa migliore. Riprova!</div>}
         {status === 'done' && (
           <div className="col" style={{ gap: 6 }}>
-            <div className="good"><b>Esatto!</b></div>
+            {gaveUp ? <b>Soluzione</b> : <div className="good"><b>Esatto!</b></div>}
             <div className="small"><Rich text={ex.explanation} /></div>
           </div>
         )}
@@ -282,7 +285,7 @@ export function ExerciseView({ ex, id }: { ex: Exercise; id: string }) {
         <div className="row wrap">
           {status === 'ko' && <button className="btn" onClick={retry}><Icon name="retry" size={16} /> Riprova</button>}
           {status !== 'done' && !hint && <button className="btn" onClick={() => setHint(true)}><Icon name="hint" size={16} /> Aiuto</button>}
-          {status !== 'done' && <button className="btn ghost" onClick={() => { setStatus('done'); }}>Soluzione</button>}
+          {status !== 'done' && <button className="btn ghost" onClick={() => { clearTimeout(reply.current); setGaveUp(true); setStatus('done'); }}>Soluzione</button>}
           {status === 'done' && <button className="btn" onClick={reset}>Rifai</button>}
         </div>
         {status === 'done' && <div className="mono small muted">{solText}</div>}

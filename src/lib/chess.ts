@@ -149,11 +149,81 @@ export function squareColor(sq: string): 'light' | 'dark' {
 
 export const FILES = 'abcdefgh';
 
+const FEN_ERRORS: [RegExp, string][] = [
+  [/six space-delimited/, 'mancano dei campi (ne servono sei)'],
+  [/move number|half move/, 'il numero delle mosse non è valido'],
+  [/en-passant/, 'la casa di en passant non è valida'],
+  [/castling/, "i diritti d'arrocco non sono validi"],
+  [/side-to-move/, 'non è chiaro chi deve muovere'],
+  [/missing white king/, 'manca il re bianco'],
+  [/missing black king/, 'manca il re nero'],
+  [/too many white kings/, "c'è più di un re bianco"],
+  [/too many black kings/, "c'è più di un re nero"],
+  [/pawns are on the edge/, "c'è un pedone sulla prima o sull'ultima traversa"],
+  [/piece data/, 'la disposizione dei pezzi non è valida'],
+];
+
+/** Problema della posizione (in italiano) o null se si può usare, anche dal motore. */
 export function validateFen(fen: string): string | null {
+  let c: Chess;
   try {
-    new Chess(fen);
-    return null;
+    c = new Chess(fen);
   } catch (e) {
-    return (e as Error).message;
+    const msg = (e as Error).message;
+    return FEN_ERRORS.find(([re]) => re.test(msg))?.[1] ?? 'posizione non leggibile';
   }
+  // casi che chess.js accetta ma su cui Stockfish si chiude
+  const turn = c.turn();
+  const other: Color = turn === 'w' ? 'b' : 'w';
+  if (c.isAttacked(c.findPiece({ type: 'k', color: other })[0], turn)) {
+    return `il re ${other === 'w' ? 'bianco' : 'nero'} è sotto scacco ma tocca ${turn === 'w' ? 'al Bianco' : 'al Nero'}`;
+  }
+  for (const color of ['w', 'b'] as const) {
+    const n = (type: PieceSymbol) => c.findPiece({ type, color }).length;
+    // ogni pezzo in più rispetto all'inizio può venire solo da un pedone promosso
+    const promoted = Math.max(0, n('q') - 1) + Math.max(0, n('r') - 2) + Math.max(0, n('b') - 2) + Math.max(0, n('n') - 2);
+    if (n('p') + promoted > 8) return `troppi pezzi ${color === 'w' ? 'bianchi' : 'neri'}`;
+  }
+  return null;
+}
+
+/** Nome da scrivere in un'intestazione PGN: virgolette, barre e a capo la renderebbero illeggibile. */
+export function pgnName(name: string): string {
+  return name.replace(/"/g, "'").replace(/\\/g, '/').replace(/[\u0000-\u001f]/g, ' ').trim() || '?';
+}
+
+/** Prima partita contenuta in un testo PGN (i file esportati ne contengono spesso molte). */
+function firstGame(text: string): string {
+  const lines = text.split('\n');
+  let moves = false;
+  for (let i = 0; i < lines.length; i++) {
+    const tag = /^\s*\[\w+\s+"/.test(lines[i]);
+    if (tag && moves) return lines.slice(0, i).join('\n');
+    if (!tag && lines[i].trim()) moves = true;
+  }
+  return text;
+}
+
+export interface PgnGame {
+  headers: Record<string, string>;
+  startFen: string;
+  sans: string[];
+  pgn: string;
+}
+
+/** Legge un PGN. Lancia un errore con un messaggio in italiano se non è leggibile. */
+export function readPgn(text: string): PgnGame {
+  const pgn = firstGame(text.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n').trim());
+  const c = new Chess();
+  try {
+    c.loadPgn(pgn);
+  } catch (e) {
+    const bad = /Invalid move in PGN: (.+)/.exec((e as Error).message)?.[1];
+    throw new Error(bad ? `la mossa "${bad}" non è valida` : 'il testo non è una partita');
+  }
+  const h = c.history({ verbose: true });
+  const startFen = h[0]?.before ?? c.fen();
+  const err = validateFen(startFen);
+  if (err) throw new Error('posizione iniziale non valida, ' + err);
+  return { headers: c.getHeaders(), startFen, sans: h.map((m) => m.san), pgn };
 }

@@ -1,5 +1,5 @@
 import { Board } from '../components/Board';
-import { DEFAULT_PROFILE, gamesStore, profileStore, settingsStore, useSettings, type Settings } from '../lib/storage';
+import { DEFAULT_PROFILE, cleanGames, cleanProfile, cleanSettings, gamesStore, profileStore, settingsStore, useSettings, type Settings } from '../lib/storage';
 import { play, setSoundPack, soundPack, SOUND_KINDS, type SoundKind } from '../lib/sound';
 import { PROFILE_AVATARS } from '../components/art/avatars';
 import { svgSrc } from '../components/art/svg';
@@ -87,9 +87,11 @@ export function SettingsPage() {
       if (!f) return;
       try {
         const d = JSON.parse(await f.text());
-        if (d.settings) settingsStore.set({ ...settingsStore.value, ...d.settings });
-        if (d.profile) profileStore.set({ ...DEFAULT_PROFILE, ...d.profile });
-        if (d.games) gamesStore.set(d.games);
+        // il file può essere di un'altra versione o ritoccato a mano: entrano solo i dati che l'app sa leggere
+        if (!d || typeof d !== 'object' || !(d.settings || d.profile || Array.isArray(d.games))) throw new Error('non è un backup');
+        if (d.settings) settingsStore.set(cleanSettings({ ...settingsStore.value, ...d.settings }));
+        if (d.profile) profileStore.set(cleanProfile(d.profile));
+        if (Array.isArray(d.games)) gamesStore.set(cleanGames(d.games));
         alert('Backup ripristinato.');
       } catch {
         alert('File non valido.');
@@ -101,7 +103,7 @@ export function SettingsPage() {
   return (
     <div className="page">
       <div className="page-head"><div><h1>Impostazioni</h1></div></div>
-      <div className="grid" style={{ gridTemplateColumns: '1fr 380px', alignItems: 'start' }}>
+      <div className="grid" style={{ gridTemplateColumns: '1fr minmax(0, 380px)', alignItems: 'start' }}>
         <div className="col" style={{ gap: 18 }}>
           <div className="card">
             <h3>Profilo</h3>
@@ -219,9 +221,9 @@ export function SettingsPage() {
           <div className="thumb"><Board fen="r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4" lastMove={['g8', 'f6']} arrows={[{ from: 'h5', to: 'f7', color: '#e5342b' }]} /></div>
           <div className="muted small" style={{ marginTop: 8 }}>Anteprima</div>
           <div className="muted small" style={{ marginTop: 14, lineHeight: 1.6 }}>
-            Scorciatoie: <span className="kbd">←</span> <span className="kbd">→</span> mosse · <span className="kbd">F</span> gira · <span className="kbd">Spazio</span> mossa migliore (Analisi) · clic destro + trascina per disegnare frecce (Shift rosso, Ctrl verde, Alt giallo).
+            Scorciatoie: <span className="kbd">←</span> <span className="kbd">→</span> mosse · <span className="kbd">F</span> gira · <span className="kbd">Spazio</span> mossa migliore (Analisi) · clic destro + trascina per disegnare frecce (Shift verde, Ctrl blu, Alt giallo).
           </div>
-          <div className="muted small" style={{ marginTop: 14 }}>MoliChess 1.2.13 · pezzi “cburnett” di Colin M.L. Burnett · Stockfish (GPLv3).</div>
+          <div className="muted small" style={{ marginTop: 14 }}>MoliChess 1.3.0 · pezzi “cburnett” di Colin M.L. Burnett · Stockfish (GPLv3).</div>
         </div>
       </div>
     </div>

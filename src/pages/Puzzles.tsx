@@ -7,17 +7,18 @@ import { PUZZLES, PUZZLE_THEMES } from '../data/puzzles';
 import type { Puzzle } from '../data/types';
 import { parseUci, sanIt, uciToSan, winProb, lineToWhiteCp } from '../lib/chess';
 import { play, playMoveSound } from '../lib/sound';
+import { moveNumber } from '../engine/review';
 import { eloUpdate, markActivity, profileStore, useGames, useProfile, useSettings } from '../lib/storage';
 import { getAnalysisEngine } from '../engine/stockfish';
 
 type Mode = 'rated' | 'rush' | 'theme' | 'mistakes';
 type Status = 'play' | 'ok' | 'ko' | 'done' | 'checking';
 
-export function Puzzles({ mode: initialMode, theme: initialTheme }: { mode?: Mode; theme?: string }) {
+export function Puzzles({ mode: initialMode, theme: initialTheme, puzzleId }: { mode?: Mode; theme?: string; puzzleId?: string }) {
   const [mode, setMode] = useState<Mode | null>(initialMode ?? null);
   const [theme, setTheme] = useState<string | undefined>(initialTheme);
   if (!mode) return <PuzzleHome onPick={(m, t) => { setMode(m); setTheme(t); }} />;
-  return <PuzzleRunner mode={mode} theme={theme} onExit={() => setMode(null)} />;
+  return <PuzzleRunner mode={mode} theme={theme} first={mode === initialMode ? puzzleId : undefined} onExit={() => setMode(null)} />;
 }
 
 function PuzzleHome({ onPick }: { onPick: (m: Mode, theme?: string) => void }) {
@@ -87,7 +88,7 @@ function collectMistakes(games: ReturnType<typeof useGames>): Puzzle[] {
     for (const m of g.review.moves) {
       if (g.playerColor && m.color !== g.playerColor) continue;
       if (!['blunder', 'mistake', 'miss'].includes(m.cls) || !m.bestUci) continue;
-      out.push({ id: `err-${g.id}-${m.ply}`, fen: m.fenBefore, moves: [m.bestUci], rating: 1000, themes: ['mistakes'], title: `${g.white} – ${g.black}, mossa ${Math.ceil(m.ply / 2)}` });
+      out.push({ id: `err-${g.id}-${m.ply}`, fen: m.fenBefore, moves: [m.bestUci], rating: 1000, themes: ['mistakes'], title: `${g.white} – ${g.black}, mossa ${moveNumber(m)}` });
     }
   }
   return out;
@@ -103,7 +104,7 @@ function pickRated(rating: number, solved: string[], exclude: Set<string>, pool 
   return (c.length ? c : pool)[Math.floor(Math.random() * (c.length ? c.length : pool.length))];
 }
 
-function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onExit: () => void }) {
+function PuzzleRunner({ mode, theme, first, onExit }: { mode: Mode; theme?: string; first?: string; onExit: () => void }) {
   const profile = useProfile();
   const settings = useSettings();
   const games = useGames();
@@ -112,11 +113,24 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
   const [rush, setRush] = useState<{ score: number; strikes: number; endAt: number; results: boolean[]; level: number } | null>(
     mode === 'rush' ? { score: 0, strikes: 0, endAt: Date.now() + 180000, results: [], level: 400 } : null,
   );
+  const rushRef = useRef(rush);
+  rushRef.current = rush;
+  const [newBest, setNewBest] = useState(false);
   const [now, setNow] = useState(Date.now());
+  // risposte e animazioni in arrivo: valgono solo per il puzzle (e il tentativo) in cui sono partite
+  const timers = useRef<number[]>([]);
+  const attempt = useRef(0);
+  const later = (fn: () => void, ms: number) => { timers.current.push(window.setTimeout(fn, ms)); };
+  const clearPending = () => {
+    timers.current.forEach(clearTimeout);
+    timers.current = [];
+    attempt.current++;
+  };
+  useEffect(() => clearPending, []);
 
   const next = (): Puzzle => {
     let pz: Puzzle;
-    if (mode === 'rush') pz = pickRated(rush?.level ?? 400, [], seen.current);
+    if (mode === 'rush') pz = pickRated(rushRef.current?.level ?? 400, [], seen.current);
     else if (mode === 'theme') pz = pickRated(profileStore.value.puzzleRating, profileStore.value.solvedIds, seen.current, PUZZLES.filter((p) => p.themes.includes(theme!)));
     else if (mode === 'mistakes') {
       const left = mistakesPool.filter((p) => !seen.current.has(p.id));
@@ -126,7 +140,12 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
     return pz;
   };
 
-  const [puzzle, setPuzzle] = useState<Puzzle>(() => next());
+  const [puzzle, setPuzzle] = useState<Puzzle>(() => {
+    const pz = PUZZLES.find((p) => p.id === first);
+    if (!pz) return next();
+    seen.current.add(pz.id);
+    return pz;
+  });
   const [step, setStep] = useState(0); // indice in moves
   const [fen, setFen] = useState(puzzle.fen);
   const [status, setStatus] = useState<Status>('play');
@@ -135,12 +154,14 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
   const [lastMove, setLastMove] = useState<[string, string] | null>(null);
   const [delta, setDelta] = useState<number | null>(null);
   const [showSolution, setShowSolution] = useState(false);
-  const counted = useRef(false);
+  // il puzzle del giorno si può riaprire: se è già risolto non si conta di nuovo
+  const counted = useRef(!!first && profileStore.value.solvedIds.includes(first));
 
   const solverColor = puzzle.fen.split(' ')[1] as 'w' | 'b';
   const orientation = solverColor === 'w' ? 'white' : 'black';
 
   const load = (pz: Puzzle) => {
+    clearPending();
     setPuzzle(pz);
     setStep(0);
     setFen(pz.fen);
@@ -164,6 +185,7 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
   useEffect(() => {
     if (rushOver && rush) {
       play('game-end');
+      setNewBest(rush.score > profileStore.value.rushBest);
       if (rush.score > profileStore.value.rushBest) profileStore.set((p) => ({ ...p, rushBest: rush.score }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -211,12 +233,14 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
       setLastMove([m.from, m.to]);
       playMoveSound(m);
       setStatus('checking');
+      const run = attempt.current;
       getAnalysisEngine().analyze(c.fen(), { depth: 14 }).then(async (r) => {
         const before = await getAnalysisEngine().analyze(puzzle.fen, { depth: 14 });
+        if (run !== attempt.current) return;
         const mover = (cp: number) => (solverColor === 'w' ? winProb(cp) : 1 - winProb(cp));
         const ok = r.lines[0] && before.lines[0] && mover(lineToWhiteCp(before.lines[0], solverColor)) - mover(lineToWhiteCp(r.lines[0], c.turn())) < 0.05;
         if (ok) { setStatus('done'); play('good'); } else { setStatus('ko'); setFailed(true); play('bad'); }
-      }).catch(() => setStatus('ko'));
+      }).catch(() => { if (run === attempt.current) setStatus('ko'); });
       return true;
     }
     setFen(c.fen());
@@ -227,7 +251,7 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
       setFailed(true);
       record(false);
       play('bad');
-      if (mode === 'rush') setTimeout(() => load(next()), 900);
+      if (mode === 'rush') later(() => load(next()), 900);
       return true;
     }
     const nextStep = step + 1;
@@ -235,12 +259,12 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
       setStatus('done');
       if (!failed) record(true);
       play('good');
-      if (mode === 'rush') setTimeout(() => load(next()), 600);
+      if (mode === 'rush') later(() => load(next()), 600);
       return true;
     }
     setStatus('ok');
     // risposta dell'avversario
-    setTimeout(() => {
+    later(() => {
       const reply = puzzle.moves[nextStep];
       const m2 = c.move(parseUci(reply));
       setFen(c.fen());
@@ -263,11 +287,10 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
   };
 
   const solution = () => {
+    clearPending();
     record(false);
     setFailed(true);
     setShowSolution(true);
-    const c = new Chess(fen);
-    void c;
     setStatus('done');
     // anima la soluzione dal punto corrente
     const c2 = new Chess(puzzle.fen);
@@ -275,7 +298,7 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
     const rest = puzzle.moves.slice(step);
     setFen(c2.fen());
     rest.forEach((u, i) => {
-      setTimeout(() => {
+      later(() => {
         const m = c2.move(parseUci(u));
         setFen(c2.fen());
         setLastMove([m.from, m.to]);
@@ -328,7 +351,7 @@ function PuzzleRunner({ mode, theme, onExit }: { mode: Mode; theme?: string; onE
             <div className="col center" style={{ alignItems: 'center', marginTop: 20 }}>
               <Icon name="trophy" size={44} className="accent" />
               <h2>Fine! Punteggio: {rush!.score}</h2>
-              {rush!.score >= profile.rushBest && rush!.score > 0 && <div className="good">Nuovo record!</div>}
+              {newBest && <div className="good">Nuovo record!</div>}
               <button className="btn primary" onClick={() => { seen.current.clear(); setRush({ score: 0, strikes: 0, endAt: Date.now() + 180000, results: [], level: 400 }); load(pickRated(400, [], new Set())); }}>Gioca ancora</button>
             </div>
           ) : (
