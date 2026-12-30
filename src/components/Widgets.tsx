@@ -177,7 +177,7 @@ export function EvalGraph({ evals, current, onSelect, classes }: { evals: number
       <path d={area} fill="#e9ecf2" />
       <line x1={0} x2={W} y1={H / 2} y2={H / 2} stroke="#5b8def" strokeOpacity={0.35} strokeWidth={1} />
       {classes?.map((c, i) =>
-        c && markColor[c] ? <circle key={i} cx={pts[i + 1]?.[0]} cy={pts[i + 1]?.[1]} r={4} fill={markColor[c]} stroke="#050506" strokeWidth={1} /> : null,
+        c && markColor[c] ? <g key={i} strokeLinecap="round">{([['#050506', 11], [markColor[c], 8]] as const).map(([col, w]) => <path key={w} d={`M${pts[i + 1]?.[0]},${pts[i + 1]?.[1]}h0`} stroke={col} strokeWidth={w} vectorEffect="non-scaling-stroke" />)}</g> : null,
       )}
       {current >= 0 && current < pts.length && <line x1={pts[current][0]} x2={pts[current][0]} y1={0} y2={H} stroke="#5b8def" strokeWidth={2} />}
     </svg>

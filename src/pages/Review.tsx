@@ -4,7 +4,7 @@ import { Board, type Arrow } from '../components/Board';
 import { ClassIcon } from '../components/ClassIcon';
 import { EvalBar, EvalGraph, MoveList, NavButtons, PlayerBar } from '../components/Widgets';
 import { Icon } from '../components/Icon';
-import { CLASS_INFO, CLASS_ORDER, moveNumber, type MoveClass, type ReviewData } from '../engine/review';
+import { CLASS_INFO, CLASS_ORDER, moveNumber, REVIEW_VERSION, type MoveClass, type ReviewData } from '../engine/review';
 import { BOTS, botAvatar } from '../engine/bots';
 import { COACH_AVATAR } from '../components/art/avatars';
 import { svgSrc } from '../components/art/svg';
@@ -32,8 +32,8 @@ export function Review({ gameId }: { gameId: string }) {
   const [retry, setRetry] = useState<{ ply: number; status: 'try' | 'ok' | 'ko' | 'checking'; fen: string; tried?: string } | null>(null);
   const cancelled = useRef(false);
 
-  // le revisioni più vecchie possono essere senza dettaglio (tolto per fare spazio): si rifanno
-  const review = game?.review?.moves.length ? game.review : undefined;
+  // senza dettaglio (tolto per fare spazio) o fatte con i criteri vecchi: si rifanno
+  const review = game?.review?.moves.length && game.review.v === REVIEW_VERSION ? game.review : undefined;
   const startFen = game?.startFen ?? START_FEN;
   const line = useMemo(() => {
     if (!game) return [START_FEN];
@@ -216,7 +216,7 @@ export function Review({ gameId }: { gameId: string }) {
                 <div className="spinner" style={{ width: 40, height: 40, borderWidth: 3 }} />
                 <h3>Il coach sta analizzando la partita…</h3>
                 <div className="progress" style={{ width: '100%' }}><div style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
-                <div className="muted small">Posizione {progress.done} di {progress.total} · profondità {settings.reviewDepth}</div>
+                <div className="muted small">{progress.done < 60 ? 'Prima lettura della partita' : 'Controllo più a fondo dei momenti critici'} · {progress.done}%</div>
               </div>
             ) : (
               <div className="col" style={{ marginTop: 20 }}>

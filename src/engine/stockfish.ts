@@ -226,3 +226,8 @@ export const getAnalysisEngine = () => (analysisEngine ??= new Engine());
 /** Motore a parte per riconoscere le mosse brillanti in partita (si avvia solo al primo sacrificio). */
 let fxEngine: Engine | null = null;
 export const getFxEngine = () => (fxEngine ??= new Engine());
+
+/** Motori della revisione: più d'uno se il processore ha margine, uno solo sui PC piccoli. */
+let reviewEngines: Engine[] | null = null;
+export const getReviewEngines = () =>
+  (reviewEngines ??= Array.from({ length: Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 3))) }, () => new Engine()));

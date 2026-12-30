@@ -1,5 +1,5 @@
 import { reviewGame, type ReviewData } from '../engine/review';
-import { getAnalysisEngine } from '../engine/stockfish';
+import { getReviewEngines } from '../engine/stockfish';
 import { gamesStore, updateGame } from './storage';
 
 /** Revisione condivisa: parte a fine partita e la pagina Revisione riusa lo stesso lavoro. */
@@ -19,9 +19,10 @@ export function getReviewJob(id: string): Job | undefined {
 export function startReview(id: string, startFen: string, moves: string[], depth: number): Job {
   const existing = jobs.get(id);
   if (existing && !existing.cancelled) return existing;
-  const job: Job = { promise: Promise.resolve(null), progress: { done: 0, total: moves.length + 1 }, listeners: new Set(), cancelled: false };
+  const job: Job = { promise: Promise.resolve(null), progress: { done: 0, total: 100 }, listeners: new Set(), cancelled: false };
+  const known = gamesStore.value.find((g) => g.id === id);
   job.promise = reviewGame(
-    getAnalysisEngine(),
+    getReviewEngines(),
     startFen,
     moves,
     depth,
@@ -31,6 +32,7 @@ export function startReview(id: string, startFen: string, moves: string[], depth
     },
     () => job.cancelled,
     'review-' + id,
+    { w: known?.whiteElo, b: known?.blackElo },
   )
     .then((r) => {
       if (gamesStore.value.some((g) => g.id === id)) {
@@ -53,5 +55,5 @@ export function cancelReview(id: string) {
   if (!j) return;
   j.cancelled = true;
   jobs.delete(id);
-  getAnalysisEngine().stop('review-' + id);
+  getReviewEngines().forEach((e) => e.stop('review-' + id));
 }
